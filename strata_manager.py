@@ -728,7 +728,7 @@ def cmd_status(args):
                             else "none: anyone who reaches the ports can use them"))
     print()
     for k, m in st["models"].items():
-        print(f"  {'●' if m['state'] == 'loaded' else '○'} {m['name']:<22} :{m['port']:<6} "
+        print(f"  {'●' if m['state'] == 'loaded' else '○'} {m['name']:<25} :{m['port']:<6} "
               f"{m['profile']:<12} {_model_line(k, m)}")
         if args.verbose:
             print(f"      names: {', '.join(m['names'])}   backend :{m['backend_port']}  pid {m['pid'] or '-'}  "
@@ -758,7 +758,7 @@ def cmd_list(args):
     for k, m in reg["models"].items():
         live = st["models"].get(k) or {}
         e = reg["engines"][m["engine"]]
-        print(f"  {k:<10} {m.get('name', k):<22} :{m['port']}  engine {m['engine']} ({e.get('api', 'strata')})  "
+        print(f"  {k:<10} {m.get('name', k):<25} :{m['port']}  engine {m['engine']} ({e.get('api', 'strata')})  "
               f"{live.get('state', '?')}")
         print(f"             names: {', '.join(sr.model_names(k, m))}")
         for pn in m["profiles"]:
@@ -1202,16 +1202,41 @@ def cmd_test(args):
           + (f"   tokens: prompt {u.get('prompt_tokens')} / completion {u.get('completion_tokens')}" if u else ""))
 
 
-def _bench_prompt(tokens: int) -> str:
-    para = ("The quick brown fox jumps over the lazy dog while the network stack retransmits a lost "
-            "segment and the congestion window halves. ")
-    return (para * max(1, tokens // 24))[: tokens * 4] + "\n\nSummarise the text above in two sentences."
+_LOG_WORDS = {
+    "unit": ["pump", "valve", "boiler", "chiller", "compressor", "fan", "heater", "sensor", "relay", "inverter",
+             "turbine", "gearbox", "conveyor", "press", "mixer", "filter"],
+    "site": ["north yard", "east wing", "dock 4", "line 7", "the roof", "basement B", "hall 2", "the annex"],
+    "who": ["Adaeze", "Bjorn", "Chen", "Dalia", "Emeka", "Farah", "Goran", "Hana", "Ivo", "Jun", "Kalani", "Lior"],
+    "what": ["reported a pressure drop", "tripped its breaker", "ran hot", "logged a vibration spike",
+             "was serviced", "failed a self-test", "came back online", "drew excess current",
+             "missed a heartbeat", "was recalibrated", "leaked coolant", "passed inspection"],
+}
 
 
-def _bench_one(port: int, model: str, runs: int, warmup: int, max_tokens: int, prompt_tokens: int,
-               thinking: bool = False) -> dict:
+def _bench_prompt(tokens: int, seed: int | None = None) -> str:
+    """About `tokens` tokens of varied maintenance-log text, then a question about it.
+
+    Varied on purpose: repeated filler lets lookup/speculative decoding copy from the prompt and inflates
+    decode speed. A random first line makes every prompt new, so no prefix cache can answer it."""
+    import random
+    rng = random.Random(seed if seed is not None else time.time_ns())
+    w = _LOG_WORDS
+    lines = [f"Log export {rng.getrandbits(64):016x}. Each line is one maintenance record."]
+    n = 0
+    while n * 41 < tokens:                                       # a record is ~41 tokens (Qwen3.8)
+        n += 1
+        lines.append(f"Record {n}: at {rng.randint(0, 23):02d}:{rng.randint(0, 59):02d} the {rng.choice(w['unit'])} "
+                     f"in {rng.choice(w['site'])} {rng.choice(w['what'])} ({rng.uniform(1, 999):.1f} units); "
+                     f"{rng.choice(w['who'])} filed ticket {rng.randint(10000, 99999)}.")
+    who = rng.choice(w["who"])
+    return ("\n".join(lines) + f"\n\nWhich three of these records about {who} look most serious, and why? "
+            "Answer in one short paragraph.")
+
+
+def _bench_one(port: int, model: str, runs: int, warmup: int, max_tokens: int, prompt_tokens: list[int],
+               thinking: bool = False, context: int | None = None, long_max_tokens: int = 128) -> dict:
     extra = {} if thinking else NO_THINK
-    out = {"classes": {}}
+    out = {"classes": {}, "long": []}
     for i in range(warmup):
         print(f"    warmup {i + 1}/{warmup}...", flush=True)
         _stream_chat(port, model, BENCH_PROMPTS["chat"], 64, extra=extra)
@@ -1224,61 +1249,108 @@ def _bench_one(port: int, model: str, runs: int, warmup: int, max_tokens: int, p
             print(f"    {cls:<6} run {i + 1}/{runs}: {rates[-1]:6.1f} tok/s  ({n} tok, ttft {res['ttft']:.2f}s)",
                   flush=True)
         out["classes"][cls] = sorted(rates)[len(rates) // 2]
-    if prompt_tokens:
-        res = _stream_chat(port, model, _bench_prompt(prompt_tokens), 8, extra=extra)
-        n = int((res["usage"] or {}).get("prompt_tokens") or prompt_tokens)
-        out["prefill"] = {"prompt_tokens": n, "ttft": round(res["ttft"], 2),
-                          "prefill_tps": round(n / max(1e-6, res["ttft"]), 1)}
-        print(f"    prefill: {n} tokens in {res['ttft']:.1f}s = {out['prefill']['prefill_tps']:.0f} tok/s")
+    for want in prompt_tokens or []:
+        # ~10% headroom: the filler's token estimate is rough, and the answer needs room too.
+        if context and want * 1.1 + long_max_tokens > context:
+            print(f"    long {want:>7}: skipped (context {context})")
+            out["long"].append({"want": want, "skipped": f"context {context}"})
+            continue
+        t0 = time.monotonic()
+        res = _stream_chat(port, model, _bench_prompt(want), long_max_tokens, extra=extra)
+        n = int((res["usage"] or {}).get("prompt_tokens") or want)
+        r = {"want": want, "prompt_tokens": n, "ttft": round(res["ttft"], 2),
+             "prefill_tps": round(n / max(1e-6, res["ttft"]), 1),
+             "decode_tps": round(_decode_tps(res), 2), "total_s": round(time.monotonic() - t0, 1)}
+        out["long"].append(r)
+        print(f"    long {n:>7} tok: prefill {r['ttft']:.1f}s = {r['prefill_tps']:.0f} tok/s, "
+              f"then decode {r['decode_tps']:.1f} tok/s", flush=True)
+    if out["long"] and out["long"][0].get("prefill_tps"):
+        out["prefill"] = out["long"][0]                       # the first format's field
     return out
 
 
 def cmd_benchmark(args):
     reg = _reg()
-    key = _model_key(reg, args.model)
-    m = reg["models"][key]
+    keys = [_model_key(reg, x) for x in args.model]
+    if args.profile and len(keys) > 1:
+        _die("--profile goes with one model; for several models each runs its current profile")
     st = _need_router()
-    orig = st["models"][key]["profile"]
-    profiles = args.profile or [orig]
-    for p in profiles:
-        if p not in m["profiles"]:
-            _die(f"{key} has no profile {p!r}")
+    plan = []                                                  # (key, profile)
+    for key in keys:
+        m = reg["models"][key]
+        for p in args.profile or [st["models"][key]["profile"]]:
+            if p not in m["profiles"]:
+                _die(f"{key} has no profile {p!r}")
+            plan.append((key, p))
+    orig = {key: st["models"][key]["profile"] for key in keys}
     results = {}
     try:
-        for p in profiles:
+        for key, p in plan:
+            m = reg["models"][key]
+            label = key if len(keys) > 1 else p
             print(f"\n  == {key} / {p} ==")
-            cur = (_status() or {}).get("models", {}).get(key, {}).get("profile")
-            if cur != p:
+            cur = (_status() or {}).get("models", {}).get(key, {})
+            if not cur.get("enabled"):
+                _ctl("enable", model=key, profile=p)
+            elif cur.get("profile") != p:
                 print(f"    restarting with profile {p}")
                 _ctl("restart", model=key, profile=p)
             t0 = time.time()
             _ctl("load", model=key)
             print(f"    loaded ({time.time() - t0:.0f}s)")
+            ctx = next((e.get("context_length") for e in _models_doc().get("data", [])
+                        if e.get("id") == sr.model_names(key, m)[0]), None)
             try:
-                results[p] = _bench_one(m["port"], sr.model_names(key, m)[0], args.runs, args.warmup,
-                                        args.max_tokens, args.prompt_tokens, args.thinking)
+                results[label] = _bench_one(m["port"], sr.model_names(key, m)[0], args.runs, args.warmup,
+                                            args.max_tokens, args.prompt_tokens, args.thinking, ctx,
+                                            args.long_max_tokens)
+                results[label].update({"model": key, "profile": p, "context": ctx})
             except (RuntimeError, OSError) as e:
                 print(f"    FAILED: {e}")
-                results[p] = {"error": str(e)}
+                results[label] = {"model": key, "profile": p, "context": ctx, "error": str(e)}
     finally:
-        cur = (_status() or {}).get("models", {}).get(key, {}).get("profile")
-        if cur and cur != orig:
-            print(f"\n  back to profile {orig}")
-            _ctl("restart", model=key, profile=orig)
+        for key, p0 in orig.items():
+            cur = (_status() or {}).get("models", {}).get(key, {}).get("profile")
+            if cur and cur != p0:
+                print(f"\n  back to profile {p0} for {key}")
+                _ctl("restart", model=key, profile=p0)
     print(f"\n  decode tok/s (median of {args.runs}, {args.max_tokens} tokens"
           f"{', thinking on' if args.thinking else ', temperature 0, thinking off'})")
-    print(f"  {'profile':<14} {'code':>7} {'chat':>7} {'agent':>7}   prefill")
-    for p, r in results.items():
+    print(f"  {'':<16} {'context':>8} {'code':>7} {'chat':>7} {'agent':>7}")
+    for lab, r in results.items():
         c = r.get("classes", {})
-        pf = r.get("prefill", {})
-        print(f"  {p:<14} " + " ".join(f"{c.get(k, 0):>7.1f}" for k in BENCH_PROMPTS) + "   "
-              + (f"{pf['prefill_tps']:.0f} tok/s @ {pf['prompt_tokens']}" if pf else "-")
+        print(f"  {lab:<16} {r.get('context') or '?':>8} " + " ".join(f"{c.get(k, 0):>7.1f}" for k in BENCH_PROMPTS)
               + (f"   ERROR {r['error']}" if r.get("error") else ""))
+    if args.prompt_tokens:
+        print(f"\n  long prompts: prefill tok/s (time to first token) / decode tok/s after it ({args.long_max_tokens} tokens)")
+        print(f"  {'':<16} " + " ".join(f"{('~' + _k(w)):>24}" for w in args.prompt_tokens))
+        for lab, r in results.items():
+            cells = []
+            for w in args.prompt_tokens:
+                x = next((y for y in r.get("long", []) if y["want"] == w), None)
+                cells.append("-" if not x else "n/a" if x.get("skipped") else
+                             f"{x['prefill_tps']:.0f} ({x['ttft']:.0f}s) / {x['decode_tps']:.1f}")
+            print(f"  {lab:<16} " + " ".join(f"{c:>24}" for c in cells))
     os.makedirs(sr.BENCH_DIR, exist_ok=True)
-    path = os.path.join(sr.BENCH_DIR, f"{key}-{time.strftime('%Y%m%d-%H%M%S')}.json")
-    sr.write_json(path, {"model": key, "time": int(time.time()), "runs": args.runs, "max_tokens": args.max_tokens,
+    path = os.path.join(sr.BENCH_DIR, f"{'+'.join(keys)}-{time.strftime('%Y%m%d-%H%M%S')}.json")
+    sr.write_json(path, {"models": keys, "time": int(time.time()), "runs": args.runs, "max_tokens": args.max_tokens,
+                         "prompt_tokens": args.prompt_tokens, "long_max_tokens": args.long_max_tokens,
                          "results": results})
+    _chown_run_user(path)
     print(f"\n  saved {path}")
+
+
+def _k(n: int) -> str:
+    return f"{n // 1000}K" if n >= 1000 else str(n)
+
+
+def _models_doc() -> dict:
+    req = urllib.request.Request(f"http://127.0.0.1:{_router_port()}/v1/models", headers=_api_headers())
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.loads(r.read())
+    except (OSError, ValueError):
+        return {}
 
 
 # =============================================================================
@@ -1583,7 +1655,7 @@ def _tui_pick_model(stdscr, title: str, *, enabled_only=False, st: dict | None =
             continue
         state = sm.get("state", "?")
         attr = curses.color_pair(STATE_COLORS.get(state, 0)) if STATE_COLORS.get(state) else 0
-        items.append((f"{m.get('name', k):<22} :{m['port']}  {state:<11} {sm.get('profile', '')}", attr))
+        items.append((f"{m.get('name', k):<25} :{m['port']}  {state:<11} {sm.get('profile', '')}", attr))
         keys.append(k)
     if not keys:
         tui.pause(stdscr, "No models. Press Enter ...")
@@ -1702,9 +1774,10 @@ def _tui_act_bench(stdscr):
     picks = tui.select(stdscr, "Space picks profiles, Enter runs (none = the running one)",
                        [(f"{n:<12} {sr.effective_profile(m, n)['desc'][:90]}", 0) for n in names], multi=True)
     pf = tui.confirm(stdscr, "Also time a ~8K-token prompt (prefill)?", default=False)
-    tui.run_cmd(stdscr, cmd_benchmark, _ns(model=k, profile=[names[i] for i in picks] or None, runs=BENCH_RUNS,
+    tui.run_cmd(stdscr, cmd_benchmark, _ns(model=[k], profile=[names[i] for i in picks] or None, runs=BENCH_RUNS,
                                            warmup=BENCH_WARMUP, max_tokens=BENCH_MAX_TOKENS,
-                                           prompt_tokens=8000 if pf else 0, thinking=False))
+                                           prompt_tokens=[8000] if pf else [], long_max_tokens=128,
+                                           thinking=False))
 
 
 def _tui_act_settings(stdscr):
@@ -1910,7 +1983,7 @@ def _tui_header(refresh_ms: int) -> list:
             sattr = curses.color_pair(col) | curses.A_BOLD if col else curses.A_BOLD
             dot = "●" if m["state"] == "loaded" else ("◌" if m["state"] in ("loading", "starting", "unloading",
                                                                              "waiting-gpu") else "○")
-            row = [("  ", 0), (dot, sattr), (f" {m['name'][:22]:<22} ", 0),
+            row = [("  ", 0), (dot, sattr), (f" {m['name'][:25]:<25} ", 0),
                    (f":{m['port']:<6}", curses.color_pair(_C_CYAN)), (f"{m['state']:<11} ", sattr),
                    (f"{m['profile'][:12]:<12} ", dim)]
             extra = []
@@ -2097,13 +2170,16 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.add_argument("--prompt")
     s.add_argument("--max-tokens", type=int, default=400)
     s.set_defaults(fn=cmd_test)
-    s = sub.add_parser("benchmark", help="decode (and prefill) tok/s, per profile")
-    s.add_argument("model")
+    s = sub.add_parser("benchmark", help="decode, prefill and long-context tok/s, per profile or across models")
+    s.add_argument("model", nargs="+", help="one model (with --profile), or several to compare")
     s.add_argument("--profile", action="append", help="benchmark this profile (repeatable; default: the running one)")
     s.add_argument("--runs", type=int, default=BENCH_RUNS)
     s.add_argument("--warmup", type=int, default=BENCH_WARMUP)
     s.add_argument("--max-tokens", type=int, default=BENCH_MAX_TOKENS)
-    s.add_argument("--prompt-tokens", type=int, default=0, help="also time a prompt this long (prefill)")
+    s.add_argument("--prompt-tokens", type=int, action="append", default=[],
+                   help="also time a prompt about this long: prefill, then decode at that depth (repeatable; "
+                        "sizes past a model's context are skipped)")
+    s.add_argument("--long-max-tokens", type=int, default=128, help="tokens generated after each long prompt")
     s.add_argument("--thinking", action="store_true", help="leave thinking and sampling at the model's defaults")
     s.set_defaults(fn=cmd_benchmark)
     s = sub.add_parser("tokens", help="tokens served, per model and per window")

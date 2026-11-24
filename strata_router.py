@@ -54,7 +54,7 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
               "trailers", "transfer-encoding", "upgrade", "proxy-connection"}
 # POSTs that never need the model loaded.
 NONLOAD_POST = {"/settings", "/config", "/v1/strata/cancel", "/api/show", "/api/pull", "/api/pull/cancel",
-                "/api/delete", "/api/context"}
+                "/api/delete", "/api/context", "/v1/messages/count_tokens"}   # never worth a GPU swap
 UNLOAD_POST = {"/unload", "/v1/unload", "/models/unload"}
 LOAD_POST = {"/load", "/v1/load", "/models/load"}
 # Maya downloads or deletes models on these and trusts loopback callers without a key. Through the

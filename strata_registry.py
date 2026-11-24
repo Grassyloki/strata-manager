@@ -656,5 +656,24 @@ def default_registry() -> dict:
                     },
                 },
             },
+            # The same tuned setup with a longer context window (the model's native context is 256K). Separate
+            # models rather than profiles so a client picks the window by name; they share the GPUs as usual.
+            **{f"flashnext-{k}k": {
+                "name": f"Qwen3.8-Flash-Next {k}K",
+                "model_id": f"qwen3.8-flash-next-{k}k",
+                "aliases": [f"flashnext-{k}k", f"flash-next-{k}k", f"qwen3.8-{k}k"],
+                "engine": "strata-0220",
+                "port": port,
+                "backend_port": bport,
+                "gpus": [0, 1],
+                "default_profile": "best",
+                "profiles": {
+                    "best": {
+                        "desc": f"Flash-Next best with a {k}K context (the KV cache takes VRAM from the expert cache)",
+                        "config": "configs/flashnext/ud-q4_k_xl.json",
+                        "set_args": {"--max-context": str(k * 1024)},
+                    },
+                },
+            } for k, port, bport in ((128, 10132, 10154), (256, 10133, 10155))},
         },
     }

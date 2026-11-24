@@ -28,8 +28,15 @@ Forked from the Unsloth Service Manager; the earlier qwen35moe GGUF path
 | **10100** | the router: the request's `"model"` picks the server (`GET /v1/models` lists them; a request naming no model goes to the loaded one, else `default_model`) |
 | **10105** | DeepSeek-V4.1-Flash (`deepseek-v4.1-flash`, also `deepseek`, `dsv41`, `ds`) |
 | **10120** | GLM-5.3-Flash (`glm-5.3-flash`, also `glm`, `maya`) |
-| **10130** | Qwen3.8-Flash-Next (`qwen3.8-flash-next`, also `flashnext`, `qwen3.8`) |
-| 10151-10153 | the three frontends, 127.0.0.1 only (the router's backends) |
+| **10130** | Qwen3.8-Flash-Next, 64K context (`qwen3.8-flash-next`, also `flashnext`, `qwen3.8`) |
+| **10132** | Qwen3.8-Flash-Next 128K (`qwen3.8-flash-next-128k`, also `flashnext-128k`) |
+| **10133** | Qwen3.8-Flash-Next 256K (`qwen3.8-flash-next-256k`, also `flashnext-256k`) |
+| 10151-10155 | the frontends, 127.0.0.1 only (the router's backends) |
+
+The 128K and 256K models are Flash-Next's `best` setup with a longer
+`--max-context` (256K is the model's native window). They are separate
+models, so a client picks the window by name; like every model they take the
+GPUs in turn, so switching between them is a ~30 s reload.
 
 All public ports listen on 0.0.0.0 and need the **API key**
 (`strata_manager.py apikey` shows it), sent as `Authorization: Bearer <key>`
@@ -116,6 +123,9 @@ python strata_manager.py hold --for 2h --reason "lab run"   # ... and `hold --of
 python strata_manager.py start|stop glm      # serve / stop serving (opens / closes :10120)
 python strata_manager.py test glm            # one streamed request (loads it if needed)
 python strata_manager.py benchmark glm --profile maya-m --profile maya-l [--prompt-tokens 8000]
+python strata_manager.py benchmark flashnext flashnext-128k flashnext-256k \
+       --prompt-tokens 32000 --prompt-tokens 100000 --prompt-tokens 200000   # compare models; long sizes
+                                    # past a model's context are skipped; each long prompt is new text
 python strata_manager.py settings deepseek --profile full   # full command, engine args, env
 python strata_manager.py tokens [--poll]
 python strata_manager.py logs router|deepseek [--engine] [-f]
@@ -212,7 +222,7 @@ collide.
   window each profile runs with (`context_length` / `max_model_len`, from its
   `--max-context`); `/v1/models/<name>` answers for that model. Clients that
   size prompts from it (eval harnesses) then stay inside it: Flash-Next and
-  GLM run 64K, DeepSeek 128K. On a per-model
+  GLM run 64K, DeepSeek 128K, Flash-Next 128K/256K as named. On a per-model
   port it is the frontend's own answer (or the router's while GLM's frontend
   is not up).
 - A client that times out during a swap (~50 s, longer while Studio holds
