@@ -105,7 +105,8 @@ class RouterTests(unittest.TestCase):
                      "b_be": free_port()}
         for k, api in (("a", "strata"), ("b", "maya")):
             with open(os.path.join(sr.CONFIG_DIR, f"{k}.json"), "w") as f:
-                json.dump({"exe": "/bin/true", "args": [], "model_name": f"model-{k}", "api": api}, f)
+                json.dump({"exe": "/bin/true", "args": ["--max-context", "4096"] if k == "a" else [],
+                           "model_name": f"model-{k}", "api": api}, f)
         reg = {"router": {"port": cls.ports["router"], "host": "127.0.0.1", "swap_grace_s": 1, "idle_unload_s": 4,
                           "queue_timeout_s": 30, "default_model": "a"},
                "engines": {e: {"python": sys.executable, "server": [os.path.join(HERE, "fake_frontend.py")],
@@ -296,6 +297,25 @@ class RouterTests(unittest.TestCase):
         self.assertFalse(sr.valid_key_name(""))
         self.assertFalse(sr.valid_key_name("bad/name"))
         self.assertTrue(sr.valid_key_name("claude code@laptop"))
+
+    def test_12_models_report_context(self):
+        def get(path):
+            req = urllib.request.Request(f"http://127.0.0.1:{self.ports['router']}{path}",
+                                         headers={"Authorization": f"Bearer {self.key}"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, {}
+        s, d = get("/v1/models")
+        by = {m["id"]: m for m in d["data"]}
+        self.assertEqual(by["model-a"]["context_length"], 4096)
+        self.assertEqual(by["model-a"]["max_model_len"], 4096)
+        self.assertNotIn("context_length", by["model-b"], "no --max-context: no number rather than a guess")
+        s, d = get("/v1/models/model-a")
+        self.assertEqual((s, d["id"], d["context_length"]), (200, "model-a", 4096))
+        self.assertEqual(get("/v1/models/b")[1]["id"], "model-b", "by alias, not the loaded model")
+        self.assertEqual(get("/v1/models/nope")[0], 404)
 
 
 if __name__ == "__main__":

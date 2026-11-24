@@ -208,7 +208,11 @@ collide.
 
 - Restarting the service (`router install`/`restart`) stops every frontend
   and engine (they share its cgroup).
-- `/v1/models` on the router port lists the three models. On a per-model
+- `/v1/models` on the router port lists the three models with the context
+  window each profile runs with (`context_length` / `max_model_len`, from its
+  `--max-context`); `/v1/models/<name>` answers for that model. Clients that
+  size prompts from it (eval harnesses) then stay inside it: Flash-Next and
+  GLM run 64K, DeepSeek 128K. On a per-model
   port it is the frontend's own answer (or the router's while GLM's frontend
   is not up).
 - A client that times out during a swap (~50 s, longer while Studio holds

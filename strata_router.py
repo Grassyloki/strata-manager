@@ -43,7 +43,7 @@ import sys
 import threading
 import time
 import traceback
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import strata_registry as sr  # noqa: E402
@@ -468,6 +468,7 @@ class Router:
         self.stop_evt = threading.Event()
         self.tokens = TokenBook()
         self.token = self._control_token()
+        self.ctx_cache: dict[tuple[str, str], int | None] = {}   # (model, profile) -> --max-context
         need_key = bool(self.rs.get("require_api_key", True))
         self.keys = ClientKeys(need_key)
         self.backend_key = sr.backend_key() if need_key else ""
@@ -605,6 +606,7 @@ class Router:
             else:
                 raise Busy(f"backend port {port} is held by pid {pid} ({cmd[:80]})", 60)
         cfg = sr.build_run_config(b.key, m, b.profile, self.rs["allowed_hosts"], self.backend_key)
+        self.note_context(b, cfg)                # a base config edited since: this start reports the new one
         path = sr.run_config_path(b.key)
         sr.write_json(path, cfg, 0o600)          # it holds the API key
         argv = sr.frontend_argv(self.reg, b.key, b.profile, path)
@@ -998,11 +1000,40 @@ class Router:
         except Busy as e:
             log(f"{b.key}: background load: {e}")
 
+    def context_of(self, b: Backend) -> int | None:
+        """The context window b's current profile runs with (its --max-context), cached per profile."""
+        ck = (b.key, b.profile)
+        if ck not in self.ctx_cache:
+            try:
+                self.note_context(b, sr.build_run_config(b.key, self.model(b), b.profile))
+            except (sr.RegistryError, OSError, ValueError):
+                self.ctx_cache[ck] = None
+        return self.ctx_cache.get(ck)
+
+    def note_context(self, b: Backend, cfg: dict) -> None:
+        v = sr.get_arg(cfg.get("args") or [], "--max-context")
+        self.ctx_cache[(b.key, b.profile)] = int(v) if isinstance(v, str) and v.isdigit() else None
+
+    def model_entry(self, b: Backend) -> dict:
+        """b as an OpenAI /v1/models entry, with the context fields clients size their prompts by."""
+        m = self.model(b)
+        mid = sr.model_names(b.key, m)[0]
+        d = {"id": mid, "object": "model", "created": int(self.started), "owned_by": "strata",
+             "name": m.get("name", b.key), "aliases": sr.model_names(b.key, m)[1:],
+             "status": {"value": "loaded" if self.owner is b else "unloaded"},
+             "port": m["port"], "profile": b.profile}
+        ctx = self.context_of(b)
+        if ctx:
+            d.update({"max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
+                      "meta": {"n_ctx": ctx}})
+        return d
+
     def op_reload_registry(self) -> list[str]:
         reg = sr.load_registry()
         notes = []
         with self.cv:
             self.reg, self.rs = reg, sr.router_settings(reg)
+            self.ctx_cache.clear()
             for k in reg["models"]:
                 if k not in self.backends:
                     nb = Backend(k)
@@ -1331,6 +1362,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                  "owner": router.owner.key if router.owner else None})
                 if path in ("/v1/models", "/models", "/api/tags") and self.command in ("GET", "HEAD"):
                     return self._models_list(path)
+                if path.startswith(("/v1/models/", "/models/")) and self.command in ("GET", "HEAD"):
+                    name = unquote(path.split("/models/", 1)[1])
+                    key = sr.find_model(router.reg, name)
+                    if key is None or not router.backends[key].enabled:
+                        return self._send_json(404, {"type": "error", "error": {
+                            "type": "not_found_error", "code": "model_not_found", "message": f"no model {name!r}"}})
+                    return self._send_json(200, router.model_entry(router.backends[key]))
                 b = self._pick_backend(body)
                 if b is None:
                     return
@@ -1390,11 +1428,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 continue
             m = router.model(b)
             mid = sr.model_names(k, m)[0]
-            loaded = router.owner is b
-            data.append({"id": mid, "object": "model", "created": int(router.started), "owned_by": "strata",
-                         "name": m.get("name", k), "aliases": sr.model_names(k, m)[1:],
-                         "status": {"value": "loaded" if loaded else "unloaded"},
-                         "port": m["port"], "profile": b.profile})
+            data.append(router.model_entry(b))
             tags.append({"name": mid, "model": mid, "modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
                          "size": 0, "details": {"family": m.get("name", k)}})
         if path == "/api/tags":
@@ -1526,10 +1560,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send_json(200, {"status": "ok", "unloaded": True, "model": b.key,
                                              "note": "not loaded; any request loads it"})
             if path in ("/v1/models", "/models"):
-                m = router.model(b)
-                return self._send_json(200, {"object": "list", "data": [
-                    {"id": sr.model_names(b.key, m)[0], "object": "model", "owned_by": "strata",
-                     "status": {"value": "unloaded"}}]})
+                return self._send_json(200, {"object": "list", "data": [router.model_entry(b)]})
             owner = router.owner.key if router.owner else "nobody"
             return self._send_html(503, STATUS_PAGE % (
                 f"<p><b>{router.model(b).get('name', b.key)}</b> is not loaded (the GPUs: {owner}). "
