@@ -77,6 +77,8 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertIn("localhost", cfg["allowed_hosts"])
         self.assertNotIn("api_key", cfg)
+        m2 = dict(m, model_id="qwen-128k", aliases=["q128"])
+        self.assertEqual(sr.build_run_config("k", m2, "c")["aliases"], ["qwen-128k", "k", "q128"])
         self.assertEqual(sr.build_run_config("k", m, "c", api_key="sk-b")["api_key"], "sk-b")
         self.assertEqual(sr.effective_profile(m, "b")["desc"], "base")
         m["profiles"]["a"]["extends"] = "c"

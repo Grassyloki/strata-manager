@@ -470,6 +470,13 @@ def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: s
         if n not in hosts:
             hosts.append(n)
     cfg["allowed_hosts"] = hosts
+    # The frontend answers to the registry's names too: Strata rejects a request naming another Strata catalog
+    # model ("qwen3.8-flash-next-128k" against a config named "qwen3.8-flash-next"), and echoes an alias back.
+    aliases = list(cfg.get("aliases") or [])
+    for n in model_names(key, m):
+        if n != cfg.get("model_name") and n not in aliases:
+            aliases.append(n)
+    cfg["aliases"] = aliases
     if api_key:
         # The router's backend key: the frontend checks it (the router swaps a client's key for it), and a
         # frontend with a key skips its Host check.
@@ -671,7 +678,10 @@ def default_registry() -> dict:
                     "best": {
                         "desc": f"Flash-Next best with a {k}K context (the KV cache takes VRAM from the expert cache)",
                         "config": "configs/flashnext/ud-q4_k_xl.json",
-                        "set_args": {"--max-context": str(k * 1024)},
+                        # 256K leaves <512 MiB free (the driver may then page VRAM out): keep 768 MiB back,
+                        # as the engine advises; it costs ~1% of the expert cache.
+                        "set_args": {"--max-context": str(k * 1024),
+                                     **({"--vram-reserve-mib": "768"} if k == 256 else {})},
                     },
                 },
             } for k, port, bport in ((128, 10132, 10154), (256, 10133, 10155))},

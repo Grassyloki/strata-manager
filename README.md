@@ -38,6 +38,24 @@ The 128K and 256K models are Flash-Next's `best` setup with a longer
 models, so a client picks the window by name; like every model they take the
 GPUs in turn, so switching between them is a ~30 s reload.
 
+Measured 2026-11-24 (`benchmark flashnext flashnext-128k flashnext-256k`):
+the longer window costs nothing measurable. The KV cache is small (12 of 48
+layers are full attention, int8), so the expert cache only shrinks from 8192
+slots to 7892 (128K) and 7265 (256K), and its hit rate stays ~97%.
+
+| | 64K | 128K | 256K |
+|---|---|---|---|
+| decode code / chat / agent (tok/s, mean of 2) | 126 / 102 / 123 | 129 / 98 / 129 | 127 / 97-100 / 125-134 |
+| prefill at 8K / 32K / 56K | 1.68K / 1.93K / 2.00K | 1.62K / 1.92K / 1.99K | 1.52K / 1.91-1.94K / 1.98K |
+| 100K prompt: time to first token, then decode | - | 54 s, 110 tok/s | 55 s, 98 tok/s |
+| 200K prompt | - | - | 105 s, 105-108 tok/s |
+| load | 30 s | 31 s | 26-31 s |
+
+Single decode runs vary by +-15% (speculative decoding), so the differences
+in the table are noise. The 256K model keeps `--vram-reserve-mib 768`:
+without it only ~485 MiB stays free, and below 512 MiB the driver may page
+VRAM out (decode would collapse).
+
 All public ports listen on 0.0.0.0 and need the **API key**
 (`strata_manager.py apikey` shows it), sent as `Authorization: Bearer <key>`
 (OpenAI SDKs) or `x-api-key: <key>` (Anthropic SDKs, Claude Code's

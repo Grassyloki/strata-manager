@@ -34,6 +34,7 @@ import os
 import pwd
 import re
 import shlex
+import statistics
 import shutil
 import socket
 import subprocess
@@ -1248,7 +1249,8 @@ def _bench_one(port: int, model: str, runs: int, warmup: int, max_tokens: int, p
             rates.append(round(_decode_tps(res), 2))
             print(f"    {cls:<6} run {i + 1}/{runs}: {rates[-1]:6.1f} tok/s  ({n} tok, ttft {res['ttft']:.2f}s)",
                   flush=True)
-        out["classes"][cls] = sorted(rates)[len(rates) // 2]
+        out["classes"][cls] = round(statistics.median(rates), 2)   # of 2 runs: their mean, not the faster
+        out.setdefault("runs", {})[cls] = rates
     for want in prompt_tokens or []:
         # ~10% headroom: the filler's token estimate is rough, and the answer needs room too.
         if context and want * 1.1 + long_max_tokens > context:
