@@ -2,10 +2,10 @@
 # OpenAI-compatible API test suite — whiptail TUI
 # Config stored next to the script as .api_tester.json (hidden dotfile).
 #
-# Unsloth Studio servers ALWAYS require a bearer token, so set each endpoint's
-# "auth" to an Unsloth API key (Edit Endpoint, or the "auth" field in the
-# config file). Keys are per-STUDIO_HOME and outlive any single server, so one
-# long-lived key works against every port unsloth_manager.py starts.
+# strata_manager.py starts every server with one key: STRATA_MGR_API_KEY, or
+# the one it minted into /root/.strata-pids/api_key. Endpoints are seeded with
+# it on the first run (root can read that file); otherwise set each endpoint's
+# "auth" (Edit Endpoint, or the "auth" field in the config file).
 
 set -uo pipefail
 
@@ -13,12 +13,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$SCRIPT_DIR/.api_tester.json"
 
 # ---------- manager settings ----------
-# The same local.env unsloth_manager.py reads, so a first run already knows
-# the port pool and the key. Parsed, not sourced: only UNSLOTH_MGR_* names,
+# The same local.env strata_manager.py reads, so a first run already knows
+# the port pool and the key. Parsed, not sourced: only STRATA_MGR_* names,
 # and a variable already in the environment wins (the manager's TUI hand-off
 # passes its own settings down that way).
 load_env_file() {
-    local file="${UNSLOTH_MGR_ENV_FILE:-$SCRIPT_DIR/local.env}" line key val
+    local file="${STRATA_MGR_ENV_FILE:-$SCRIPT_DIR/local.env}" line key val
     [[ -r "$file" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line#"${line%%[![:space:]]*}"}"
@@ -29,7 +29,7 @@ load_env_file() {
         key="${key%"${key##*[![:space:]]}"}"
         val="${val#"${val%%[![:space:]]*}"}"
         val="${val%"${val##*[![:space:]]}"}"
-        [[ "$key" =~ ^UNSLOTH_MGR_[A-Z0-9_]+$ ]] || continue
+        [[ "$key" =~ ^STRATA_MGR_[A-Z0-9_]+$ ]] || continue
         if [[ ${#val} -ge 2 && ( "$val" == \"*\" || "$val" == \'*\' ) ]]; then
             val="${val:1:${#val}-2}"
         fi
@@ -74,7 +74,7 @@ emptyscale=,
 fullscale=gray,'
 
 banner() {
-    printf '\n  %sunsloth api tester%s\n  %s──────────────────%s\n\n' \
+    printf '\n  %sstrata api tester%s\n  %s──────────────────%s\n\n' \
         "$C_ACCENT" "$C_RESET" "$C_MUTED" "$C_RESET"
 }
 
@@ -95,21 +95,21 @@ check_deps() {
 
 # ---------- config ----------
 # First run only: one endpoint per port in the manager's pool, carrying
-# UNSLOTH_MGR_API_KEY when one is set. Edit or delete them freely afterwards;
+# STRATA_MGR_API_KEY when one is set. Edit or delete them freely afterwards;
 # the file is never regenerated.
 init_config() {
     if [[ ! -f "$CONFIG_FILE" ]]; then
-        local base="${UNSLOTH_MGR_BASE_PORT:-10001}" n="${UNSLOTH_MGR_MAX_INSTANCES:-8}"
-        local host="${UNSLOTH_MGR_BIND_HOST:-0.0.0.0}"
+        local base="${STRATA_MGR_BASE_PORT:-10101}" n="${STRATA_MGR_MAX_INSTANCES:-4}"
+        local host="${STRATA_MGR_BIND_HOST:-0.0.0.0}"
         # A wildcard bind answers on loopback; a specific address may not.
         [[ "$host" == "0.0.0.0" || "$host" == "::" ]] && host="localhost"
         [[ "$host" == *:* ]] && host="[$host]"
         (umask 077
-         jq -n --arg host "$host" --arg key "${UNSLOTH_MGR_API_KEY:-}" \
+         jq -n --arg host "$host" --arg key "${STRATA_MGR_API_KEY:-$(cat /root/.strata-pids/api_key 2>/dev/null)}" \
                --argjson base "$base" --argjson n "$n" '{
             test_prompt: "what is a buffer overflow",
             endpoints: ([range($base; $base + $n)
-                         | {name: "Unsloth :\(.)",
+                         | {name: "Strata :\(.)",
                             url: "http://\($host):\(.)/v1", auth: $key}]
                         + [{name: "Ollama", url: "http://localhost:11434/v1",
                             auth: ""}])

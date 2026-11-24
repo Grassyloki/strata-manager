@@ -1,5 +1,5 @@
 """
-tui_lib.py — shared curses helpers for unsloth_manager.py.
+tui_lib.py — shared curses helpers for strata_manager.py.
 
 Owns the colour scheme, list/checkbox selector, text input prompt, and the
 'leave curses to run a CLI command then come back' wrapper, so a fix lands
