@@ -1,0 +1,1530 @@
+#!/usr/bin/env python3
+"""
+strata_router.py -- one owner for the GPUs, many model servers.
+
+DeepSeek-V4.1 (strata-dsv41), GLM-5.3 (Project Maya) and Qwen3.8-Flash-Next
+(Strata 0.2.20) each need both V100s, so at most one can be loaded. This
+service owns every public port and decides which model holds the GPUs:
+
+  :10100            the router port: the request's "model" picks the server
+  :10105 :10120 ... one port per model, exactly as before (any "model" name)
+
+Behind it every model's own OpenAI-compatible frontend (its serve/server.py)
+listens on 127.0.0.1 only. A request for a model that is not loaded waits
+while the router unloads the current owner (after its running turn), waits
+for the GPUs to be free -- Unsloth Studio may hold them; it is waited for,
+never killed -- and loads the wanted model. After `idle_unload_s` without a
+request the owner is unloaded so the GPUs are free for others.
+
+Fairness: while another model waits, the owner keeps taking new requests for
+`swap_grace_s` after it was loaded, then drains and hands over. A pinned
+model (keepalive) is never unloaded or swapped out; requests for other
+models get 503 while it is pinned.
+
+Runs as the `strata` account (systemd unit strata-router.service, installed
+by `strata_manager.py router install`). The control API under /router/ on
+the router port answers loopback clients holding the control token only;
+strata_manager.py is its client. Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import http.client
+import http.server
+import json
+import os
+import pwd
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import strata_registry as sr  # noqa: E402
+
+VERSION = "1.0"
+
+HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+              "trailers", "transfer-encoding", "upgrade", "proxy-connection"}
+# POSTs that never need the model loaded.
+NONLOAD_POST = {"/settings", "/config", "/v1/strata/cancel", "/api/show", "/api/pull", "/api/pull/cancel",
+                "/api/delete", "/api/context"}
+UNLOAD_POST = {"/unload", "/v1/unload", "/models/unload"}
+LOAD_POST = {"/load", "/v1/load", "/models/load"}
+# Maya downloads or deletes models on these and trusts loopback callers without a key. Through the
+# proxy every caller is loopback, so the router keeps them to callers that really are.
+LOOPBACK_ONLY_POST = {"/api/pull", "/api/pull/cancel", "/api/delete"}
+
+_log_lock = threading.Lock()
+
+
+def log(msg: str) -> None:
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    with _log_lock:
+        print(line, file=sys.stderr, flush=True)
+        try:
+            with open(sr.ROUTER_LOG, "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+class Busy(Exception):
+    def __init__(self, msg: str, retry_after: int = 30, status: int = 503):
+        super().__init__(msg)
+        self.retry_after = retry_after
+        self.status = status
+
+
+def _boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+# =============================================================================
+# GPU + PROCESS HELPERS
+# =============================================================================
+def query_gpus() -> dict[int, dict]:
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used,memory.total,uuid",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                             timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    gpus = {}
+    for line in out.strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        try:
+            gpus[int(p[0])] = {"used_mb": int(p[1]), "total_mb": int(p[2]), "uuid": p[3]}
+        except (ValueError, IndexError):
+            continue
+    return gpus
+
+
+def gpu_holders() -> list[dict]:
+    """Compute processes on the GPUs: pid, gpu index, MiB, command line."""
+    gpus = query_gpus()
+    by_uuid = {g["uuid"]: i for i, g in gpus.items()}
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                             timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    res = []
+    for line in out.strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 3:
+            continue
+        try:
+            pid = int(p[1])
+        except ValueError:
+            continue
+        try:
+            mb = int(p[2])
+        except ValueError:
+            mb = None
+        res.append({"gpu": by_uuid.get(p[0]), "pid": pid, "mb": mb, "cmd": _cmdline(pid)})
+    return res
+
+
+def _cmdline(pid: int, limit: int | None = 200) -> str:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode(errors="replace").strip()[:limit]
+    except OSError:
+        return "?"
+
+
+def _children_map() -> dict[int, list[int]]:
+    kids: dict[int, list[int]] = {}
+    for e in os.listdir("/proc"):
+        if not e.isdigit():
+            continue
+        try:
+            with open(f"/proc/{e}/stat") as f:
+                ppid = int(f.read().rpartition(")")[2].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(e))
+    return kids
+
+
+def descendants(pid: int) -> set[int]:
+    kids = _children_map()
+    out, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p not in out:
+            out.add(p)
+            todo.extend(kids.get(p, []))
+    return out
+
+
+def pids_listening(port: int) -> list[int]:
+    try:
+        out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids = set()
+    for tok in out.replace(",", " ").split():
+        if tok.startswith("pid="):
+            try:
+                pids.add(int(tok[4:]))
+            except ValueError:
+                pass
+    return sorted(pids)
+
+
+def kill_tree(pid: int, timeout: float = 30.0) -> None:
+    """SIGTERM the frontend (it stops its engine), then SIGKILL whatever is left of the tree."""
+    tree = descendants(pid)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        alive = [p for p in tree if _alive(p)]
+        if not alive:
+            return
+        time.sleep(0.5)
+    for p in tree | descendants(pid):
+        try:
+            os.kill(p, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rpartition(")")[2].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+# =============================================================================
+# BACKEND HTTP
+# =============================================================================
+def bhttp(port: int, method: str, path: str, body: dict | None = None, timeout: float = 10.0,
+          host: str = "127.0.0.1") -> tuple[int, dict]:
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        data = json.dumps(body if body is not None else {}).encode() if method == "POST" else None
+        headers = {"Content-Type": "application/json", "Host": f"127.0.0.1:{port}"}
+        conn.request(method, path, body=data, headers=headers)
+        r = conn.getresponse()
+        raw = r.read()
+        try:
+            doc = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            doc = {"raw": raw[:500].decode(errors="replace")}
+        return r.status, doc if isinstance(doc, dict) else {"value": doc}
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# TOKENS
+# =============================================================================
+_TOK_HOUR, _TOK_DAY = 3600, 86400
+_TOK_HOUR_KEEP, _TOK_DAY_KEEP = 30 * _TOK_DAY, 366 * _TOK_DAY
+
+
+class TokenBook:
+    """All-time and hourly token counts per model, banked from the frontends' /metrics totals.
+
+    A frontend's totals start at zero with its process, so a new pid (or a new `since`)
+    banks the whole counter and the same one banks the difference."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        doc = sr.read_json(sr.TOKENS_FILE, {}) or {}
+        for k in ("models", "hours", "days"):
+            if not isinstance(doc.get(k), dict):
+                doc[k] = {}
+        self.doc = doc
+        self.dirty = False
+
+    def sample(self, key: str, pid: int, totals: dict) -> None:
+        try:
+            t_in = int(totals.get("prompt_tokens") or totals.get("input_tokens") or 0)
+            t_out = int(totals.get("output_tokens") or totals.get("completion_tokens") or 0)
+        except (TypeError, ValueError):
+            return
+        ident = f"{pid}:{totals.get('since', '')}"
+        with self.lock:
+            rec = self.doc["models"].setdefault(key, {"in": 0, "out": 0})
+            if rec.get("ident") == ident:
+                d_in, d_out = t_in - int(rec.get("run_in", 0)), t_out - int(rec.get("run_out", 0))
+                if d_in < 0 or d_out < 0:          # counters went backwards: a new run after all
+                    d_in, d_out = t_in, t_out
+            else:
+                d_in, d_out = t_in, t_out
+            rec.update(ident=ident, run_in=t_in, run_out=t_out)
+            if d_in or d_out:
+                rec["in"] = int(rec.get("in", 0)) + d_in
+                rec["out"] = int(rec.get("out", 0)) + d_out
+                rec["last"] = int(time.time())
+                hk = str(int(time.time() // _TOK_HOUR))
+                h = self.doc["hours"].get(hk) or [0, 0]
+                self.doc["hours"][hk] = [int(h[0]) + d_in, int(h[1]) + d_out]
+                self._rollup()
+                self.dirty = True
+
+    def _rollup(self) -> None:
+        now = time.time()
+        hours, days = self.doc["hours"], self.doc["days"]
+        for k in list(hours):
+            try:
+                start = int(k) * _TOK_HOUR
+            except ValueError:
+                del hours[k]
+                continue
+            if now - start >= _TOK_HOUR_KEEP:
+                v = hours.pop(k)
+                dk = str(start // _TOK_DAY)
+                d = days.get(dk) or [0, 0]
+                days[dk] = [int(d[0]) + int(v[0]), int(d[1]) + int(v[1])]
+        for k in list(days):
+            try:
+                if now - int(k) * _TOK_DAY >= _TOK_DAY_KEEP:
+                    del days[k]
+            except ValueError:
+                del days[k]
+
+    def save(self) -> None:
+        with self.lock:
+            if not self.dirty:
+                return
+            try:
+                sr.write_json(sr.TOKENS_FILE, self.doc)
+                self.dirty = False
+            except OSError as e:
+                log(f"tokens: cannot save: {e}")
+
+    def summary(self) -> dict:
+        now = time.time()
+        with self.lock:
+            out = {"models": {k: {"in": v.get("in", 0), "out": v.get("out", 0),
+                                  "run_in": v.get("run_in", 0), "run_out": v.get("run_out", 0),
+                                  "last": v.get("last")}
+                              for k, v in self.doc["models"].items()},
+                   "windows": {}}
+            for label, secs in (("1h", 3600), ("24h", _TOK_DAY), ("7d", 7 * _TOK_DAY),
+                                ("30d", 30 * _TOK_DAY), ("365d", 365 * _TOK_DAY)):
+                tin = tout = 0
+                for k, v in self.doc["hours"].items():
+                    if now - int(k) * _TOK_HOUR < secs:
+                        tin += int(v[0]); tout += int(v[1])
+                for k, v in self.doc["days"].items():
+                    if now - int(k) * _TOK_DAY < secs:
+                        tin += int(v[0]); tout += int(v[1])
+                out["windows"][label] = [tin, tout]
+            out["all"] = [sum(int(v.get("in", 0)) for v in self.doc["models"].values()),
+                          sum(int(v.get("out", 0)) for v in self.doc["models"].values())]
+        return out
+
+
+# =============================================================================
+# BACKENDS
+# =============================================================================
+class Backend:
+    def __init__(self, key: str):
+        self.key = key
+        self.enabled = False
+        self.profile = ""
+        self.pinned = False
+        self.proc: subprocess.Popen | None = None
+        self.proc_profile = ""
+        self.proc_started = 0.0
+        self.inflight = 0
+        self.waiters: list[float] = []
+        self.last_used = time.time()
+        self.loaded_since = 0.0
+        self.state = "off"
+        self.note = ""
+        self.error = ""
+        self.fail_until = 0.0
+        self.respawn_at = 0.0
+        self.respawn_delay = 5.0
+        self.last_exit: int | None = None
+        self.listener: ProxyServer | None = None
+        self.listen_error = ""
+        self.live: dict = {}
+        self.last_metrics = 0.0
+        self.requests = 0
+        self.plock = threading.RLock()   # one start/stop of this frontend at a time
+
+
+class Router:
+    def __init__(self, boot: bool):
+        self.cv = threading.Condition(threading.Lock())
+        self.reg = sr.load_registry()
+        self.rs = sr.router_settings(self.reg)
+        self.backends: dict[str, Backend] = {k: Backend(k) for k in self.reg["models"]}
+        self.owner: Backend | None = None
+        self.owner_since = 0.0
+        self.swapping: str | None = None
+        self.hold_until = 0.0
+        self.hold_reason = ""
+        self.started = time.time()
+        self.stop_evt = threading.Event()
+        self.tokens = TokenBook()
+        self.token = self._control_token()
+        self.main_server: ProxyServer | None = None
+        self.uid = os.geteuid()
+        self._restore(boot)
+
+    # ---------------------------------------------------------------- setup
+    def _control_token(self) -> str:
+        try:
+            with open(sr.CONTROL_TOKEN_FILE) as f:
+                tok = f.read().strip()
+            if tok:
+                return tok
+        except OSError:
+            pass
+        tok = secrets.token_urlsafe(24)
+        os.makedirs(sr.MGR_DIR, exist_ok=True)
+        fd = os.open(sr.CONTROL_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(tok + "\n")
+        return tok
+
+    def _restore(self, boot: bool) -> None:
+        state = sr.read_json(sr.STATE_FILE, {}) or {}
+        fresh_boot = boot and state.get("boot_id") != _boot_id()
+        groups = sr.load_groups()
+        models = self.reg["models"]
+        if fresh_boot and groups["boot"] and str(groups["boot"]) in groups["slots"]:
+            slot = groups["slots"][str(groups["boot"])]
+            log(f"boot: group slot {groups['boot']} ({slot.get('name') or 'unnamed'})")
+            for mem in slot.get("members", []):
+                b = self.backends.get(mem.get("model"))
+                if not b:
+                    log(f"boot: group member {mem.get('model')!r} is not in the registry; skipped")
+                    continue
+                b.enabled = True
+                prof = mem.get("profile") or models[b.key]["default_profile"]
+                b.profile = prof if prof in models[b.key]["profiles"] else models[b.key]["default_profile"]
+                b.pinned = bool(mem.get("pinned"))
+            self._boot_preload = [m.get("model") for m in slot.get("members", []) if m.get("preload")]
+        elif state.get("models"):
+            for k, s in state["models"].items():
+                b = self.backends.get(k)
+                if not b:
+                    continue
+                b.enabled = bool(s.get("enabled"))
+                p = s.get("profile")
+                b.profile = p if p in models[k]["profiles"] else models[k]["default_profile"]
+                b.pinned = bool(s.get("pinned"))
+            if not fresh_boot and state.get("hold_until", 0) > time.time():
+                self.hold_until, self.hold_reason = state["hold_until"], state.get("hold_reason", "")
+            self._boot_preload = []
+        else:
+            for k, b in self.backends.items():
+                b.enabled = True
+            self._boot_preload = []
+        for k, b in self.backends.items():
+            if not b.profile:
+                b.profile = models[k]["default_profile"]
+            b.state = "down" if b.enabled else "off"
+
+    def save_state(self) -> None:
+        doc = {"boot_id": _boot_id(), "saved": int(time.time()),
+               "hold_until": self.hold_until, "hold_reason": self.hold_reason,
+               "models": {k: {"enabled": b.enabled, "profile": b.profile, "pinned": b.pinned}
+                          for k, b in self.backends.items()}}
+        try:
+            sr.write_json(sr.STATE_FILE, doc)
+        except OSError as e:
+            log(f"state: cannot save: {e}")
+
+    def model(self, b: Backend) -> dict:
+        return self.reg["models"][b.key]
+
+    def engine(self, b: Backend) -> dict:
+        return self.reg["engines"][self.model(b)["engine"]]
+
+    def api(self, b: Backend) -> str:
+        return self.engine(b).get("api", "strata")
+
+    def lazy(self, b: Backend) -> bool:
+        return self.api(b) == "strata"
+
+    def idle_unload_s(self, b: Backend) -> float:
+        return sr.idle_unload_for(self.reg, b.key, b.profile)
+
+    # ---------------------------------------------------------------- listeners
+    def start_listeners(self) -> None:
+        host, port = self.rs["host"], int(self.rs["port"])
+        self.main_server = ProxyServer((host, port), self, None)
+        threading.Thread(target=self.main_server.serve_forever, daemon=True, name="router-port").start()
+        log(f"router port {host}:{port}")
+        for b in self.backends.values():
+            if b.enabled:
+                self.open_listener(b)
+
+    def open_listener(self, b: Backend) -> bool:
+        if b.listener:
+            return True
+        port = int(self.model(b)["port"])
+        try:
+            srv = ProxyServer((self.rs["host"], port), self, b)
+        except OSError as e:
+            if b.listen_error != str(e):
+                log(f"{b.key}: cannot listen on :{port}: {e} (retrying)")
+            b.listen_error = str(e)
+            return False
+        b.listener, b.listen_error = srv, ""
+        threading.Thread(target=srv.serve_forever, daemon=True, name=f"port-{port}").start()
+        log(f"{b.key}: listening on {self.rs['host']}:{port}")
+        return True
+
+    def close_listener(self, b: Backend) -> None:
+        srv, b.listener = b.listener, None
+        if srv:
+            threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
+
+    # ---------------------------------------------------------------- processes
+    def proc_alive(self, b: Backend) -> bool:
+        return b.proc is not None and b.proc.poll() is None
+
+    def spawn(self, b: Backend) -> None:
+        """Start the model's frontend (not loading it, for a lazy engine)."""
+        m, e = self.model(b), self.engine(b)
+        port = int(m["backend_port"])
+        for pid in pids_listening(port):          # a frontend left behind by an earlier router
+            cmd = _cmdline(pid, None)
+            if sr.RUN_DIR in cmd:
+                log(f"{b.key}: stopping a stale frontend on :{port} (pid {pid})")
+                kill_tree(pid, 20)
+            else:
+                raise Busy(f"backend port {port} is held by pid {pid} ({cmd[:80]})", 60)
+        cfg = sr.build_run_config(b.key, m, b.profile)
+        path = sr.run_config_path(b.key)
+        sr.write_json(path, cfg)
+        argv = sr.frontend_argv(self.reg, b.key, b.profile, path)
+        env = sr.frontend_env(self.reg, b.key)
+        logp = sr.frontend_log_path(b.key)
+        _rotate(logp)
+        logf = open(logp, "a", buffering=1)
+        logf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {b.key} profile {b.profile} ===\n"
+                   f"$ {' '.join(argv)}\n\n")
+        kw = {}
+        if self.uid == 0 and sr.RUN_USER != "root":   # run by hand as root: still serve as the service account
+            pw = pwd.getpwnam(sr.RUN_USER)
+            kw = {"user": pw.pw_uid, "group": pw.pw_gid, "extra_groups": [pw.pw_gid]}
+        try:
+            b.proc = subprocess.Popen(argv, cwd=e.get("cwd") or sr.RUN_HOME, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, **kw)
+        finally:
+            logf.close()
+        b.proc_profile, b.proc_started = b.profile, time.time()
+        b.last_exit = None
+        log(f"{b.key}: frontend started, pid {b.proc.pid}, profile {b.profile}")
+
+    def wait_http(self, b: Backend, timeout: float, need_loaded: bool = False) -> None:
+        port = int(self.model(b)["backend_port"])
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.proc_alive(b):
+                code = b.proc.poll() if b.proc else None
+                raise Busy(f"{b.key}: the frontend exited (code {code}) -- see "
+                           f"{sr.frontend_log_path(b.key)}: {_tail(sr.frontend_log_path(b.key))}", 60)
+            st = self.probe(b, timeout=3)
+            if st is not None and (st or not need_loaded):
+                return
+            time.sleep(1.0)
+        raise Busy(f"{b.key}: no answer on :{port} within {timeout:.0f}s", 60)
+
+    def stop_proc(self, b: Backend) -> None:
+        if self.proc_alive(b):
+            self.poll_metrics(b)                   # bank its token counts before they go with it
+        p, b.proc = b.proc, None
+        if p and p.poll() is None:
+            log(f"{b.key}: stopping frontend pid {p.pid}")
+            kill_tree(p.pid, 45)
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    # ---------------------------------------------------------------- probes
+    def probe(self, b: Backend, timeout: float = 4.0) -> bool | None:
+        """Loaded? True/False, or None if the frontend does not answer."""
+        port = int(self.model(b)["backend_port"])
+        try:
+            if self.api(b) == "strata":
+                st, doc = bhttp(port, "GET", "/v1/status", timeout=timeout)
+                return bool(doc.get("loaded")) if st == 200 else None
+            st, doc = bhttp(port, "GET", "/health", timeout=timeout)
+            if st != 200:
+                return None
+            return doc.get("status") == "ok" and not doc.get("unloaded")
+        except (OSError, http.client.HTTPException):
+            return None
+
+    def poll_metrics(self, b: Backend) -> None:
+        if not self.proc_alive(b):
+            return
+        port = int(self.model(b)["backend_port"])
+        try:
+            st, doc = bhttp(port, "GET", "/metrics", timeout=5)
+        except (OSError, http.client.HTTPException):
+            return
+        if st != 200:
+            return
+        b.last_metrics = time.time()
+        live = doc.get("live") or {}
+        b.live = {k: live.get(k) for k in ("state", "phase", "queued", "generated", "prompt_tokens",
+                                           "prompt_read", "tok_s", "tok_s_mean", "prefill_tok_s_mean")
+                  if live.get(k) is not None}
+        reqs = doc.get("requests") or []
+        if reqs:
+            last = reqs[-1]
+            b.live["last_request"] = {k: last.get(k) for k in ("time", "prompt_tokens", "output_tokens",
+                                                               "decode_tok_s", "prompt_ms", "duration_s")}
+        if isinstance(doc.get("totals"), dict) and b.proc:
+            self.tokens.sample(b.key, b.proc.pid, doc["totals"])
+
+    # ---------------------------------------------------------------- GPU arbitration
+    def held(self) -> bool:
+        if self.hold_until and time.time() >= self.hold_until:
+            self.hold_until, self.hold_reason = 0.0, ""
+        return bool(self.hold_until)
+
+    def _others_waiting(self, b: Backend) -> bool:
+        return any(o.waiters for o in self.backends.values() if o is not b)
+
+    def _next_candidate(self) -> Backend | None:
+        best = None
+        for o in self.backends.values():
+            if o is self.owner or not o.waiters:
+                continue
+            if best is None or min(o.waiters) < min(best.waiters):
+                best = o
+        return best
+
+    def acquire(self, b: Backend, timeout: float | None = None) -> None:
+        """Block until `b` owns the GPUs and is loaded, then count one request in flight on it."""
+        timeout = float(self.rs["queue_timeout_s"]) if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        with self.cv:
+            mark = time.monotonic()
+            b.waiters.append(mark)
+            try:
+                while True:
+                    if not b.enabled:
+                        raise Busy(f"{b.key} is stopped (strata_manager.py start {b.key})", 0)
+                    if self.held():
+                        left = int(self.hold_until - time.time())
+                        raise Busy(f"the GPUs are on hold ({self.hold_reason or 'strata_manager.py hold'}); "
+                                   f"{left}s left", min(max(left, 5), 600))
+                    if time.time() < b.fail_until:
+                        raise Busy(f"{b.key} failed to load: {b.error}", int(b.fail_until - time.time()) + 1)
+                    if self.owner is b and self.swapping is None:
+                        if (b.pinned or not self._others_waiting(b)
+                                or time.monotonic() - self.owner_since < float(self.rs["swap_grace_s"])):
+                            b.inflight += 1
+                            b.requests += 1
+                            b.last_used = time.time()
+                            return
+                    elif self.swapping is None:
+                        own = self.owner
+                        if own is not None and own.pinned:
+                            raise Busy(f"{own.key} holds the GPUs and is pinned (keepalive); "
+                                       f"`strata_manager.py keepalive {own.key} --off` releases it", 60)
+                        if self._next_candidate() is b and (own is None or own.inflight == 0):
+                            self.swapping = b.key
+                            err = None
+                            self.cv.release()
+                            try:
+                                self._switch(own, b)
+                            except Exception as e:  # noqa: BLE001 -- every failure becomes a 503 for this model
+                                err = e
+                            finally:
+                                self.cv.acquire()
+                                self.swapping = None
+                                self.cv.notify_all()
+                            if err is not None:
+                                b.error = str(err)
+                                b.state = "error"
+                                b.fail_until = time.time() + float(self.rs["fail_backoff_s"])
+                                log(f"{b.key}: load failed: {err}")
+                                if not isinstance(err, Busy):
+                                    log(traceback.format_exc())
+                                raise err if isinstance(err, Busy) else Busy(str(err), 30)
+                            continue
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise Busy(f"timed out after {timeout:.0f}s waiting for the GPUs "
+                                   f"(owner: {self.owner.key if self.owner else 'none'})", 30)
+                    self.cv.wait(min(left, 2.0))
+            finally:
+                b.waiters.remove(mark)
+
+    def release(self, b: Backend) -> None:
+        with self.cv:
+            b.inflight = max(0, b.inflight - 1)
+            b.last_used = time.time()
+            b.last_metrics = 0.0                   # the monitor reads its counters on its next pass
+            self.cv.notify_all()
+
+    def _switch(self, old: Backend | None, new: Backend) -> None:
+        """Make `new` the loaded model (called with swapping set, without the lock)."""
+        t0 = time.monotonic()
+        if old is not None and old is not new:
+            log(f"swap: {old.key} -> {new.key}")
+            self._unload(old)
+            with self.cv:
+                if self.owner is old:
+                    self.owner = None
+        self._clear_strays(exclude=new)
+        self._wait_gpus(new)
+        new.error = ""
+        with new.plock:
+            if not self.proc_alive(new) or new.proc_profile != new.profile:
+                if self.proc_alive(new):
+                    self.stop_proc(new)
+                new.state = "starting"
+                self.spawn(new)
+        if self.lazy(new):
+            self.wait_http(new, 180)
+        new.state = "loading"
+        new.note = ""
+        load_t = float(self.rs["load_timeout_s"])
+        port = int(self.model(new)["backend_port"])
+        if self.lazy(new):
+            try:
+                st, doc = bhttp(port, "POST", "/load", timeout=load_t)
+            except (OSError, http.client.HTTPException) as e:
+                raise Busy(f"{new.key}: /load failed: {e}; {_tail(sr.frontend_log_path(new.key))}", 60)
+            if st != 200:
+                msg = (doc.get("error") or {}).get("message") if isinstance(doc.get("error"), dict) else doc
+                raise Busy(f"{new.key}: /load answered {st}: {msg}", 60)
+        else:
+            if self.probe(new) is False:           # up but unloaded: load it again
+                try:
+                    bhttp(port, "POST", "/models/load", {}, timeout=load_t)
+                except (OSError, http.client.HTTPException):
+                    pass
+            self.wait_http(new, load_t, need_loaded=True)
+        with self.cv:
+            self.owner, self.owner_since = new, time.monotonic()
+            new.state, new.loaded_since, new.last_used = "loaded", time.time(), time.time()
+            new.fail_until = 0.0
+        log(f"{new.key}: loaded ({new.profile}) in {time.monotonic() - t0:.0f}s")
+
+    def _unload(self, b: Backend, reason: str = "") -> None:
+        """Give the GPUs back: the frontend's unload, else stop its process."""
+        b.state = "unloading"
+        t0 = time.monotonic()
+        log(f"{b.key}: unloading{' (' + reason + ')' if reason else ''}")
+        self.poll_metrics(b)
+        ok = False
+        port = int(self.model(b)["backend_port"])
+        wait_s = float(self.rs["unload_wait_s"])
+        if self.proc_alive(b):
+            try:
+                if self.api(b) == "strata":
+                    st, doc = bhttp(port, "POST", f"/unload?wait={int(wait_s)}", timeout=wait_s + 60)
+                    ok = st == 200 and doc.get("status") in ("unloaded", "not loaded")
+                    if not ok:
+                        log(f"{b.key}: /unload answered {st} {doc}")
+                else:
+                    deadline = time.monotonic() + wait_s
+                    while time.monotonic() < deadline:
+                        st, doc = bhttp(port, "POST", "/models/unload", {}, timeout=120)
+                        if st == 200:
+                            ok = True
+                            break
+                        if st != 409:
+                            log(f"{b.key}: /models/unload answered {st} {doc}")
+                            break
+                        time.sleep(1.0)
+            except (OSError, http.client.HTTPException) as e:
+                log(f"{b.key}: unload request failed: {e}")
+        if not ok and self.proc_alive(b):
+            self.stop_proc(b)
+        self._wait_release(b)
+        b.loaded_since = 0.0
+        b.state = "idle" if self.proc_alive(b) else ("down" if b.enabled else "off")
+        log(f"{b.key}: unloaded in {time.monotonic() - t0:.0f}s" + ("" if ok else " (frontend stopped)"))
+        if b.enabled and self.lazy(b) and not self.proc_alive(b):
+            b.respawn_at = time.time() + 2
+
+    def _our_pids(self) -> dict[int, Backend]:
+        out = {}
+        for o in self.backends.values():
+            if self.proc_alive(o):
+                for p in descendants(o.proc.pid):
+                    out[p] = o
+        return out
+
+    def _wait_release(self, b: Backend, timeout: float = 90.0) -> None:
+        """Until none of b's processes holds GPU memory."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ours = {p for p, o in self._our_pids().items() if o is b}
+            if not any(h["pid"] in ours for h in gpu_holders()):
+                return
+            time.sleep(1.0)
+        log(f"{b.key}: still holds GPU memory {timeout:.0f}s after the unload; stopping its frontend")
+        self.stop_proc(b)
+
+    def _clear_strays(self, exclude: Backend) -> None:
+        """A non-owner of ours holding VRAM (a crash leftover, a vision encoder): unload it."""
+        ours = self._our_pids()
+        for h in gpu_holders():
+            o = ours.get(h["pid"])
+            if o is not None and o is not exclude and (h["mb"] or 0) > 300:
+                log(f"{o.key}: holds {h['mb']} MiB on GPU{h['gpu']} without owning the GPUs; unloading it")
+                self._unload(o, "stray")
+
+    def _wait_gpus(self, b: Backend) -> None:
+        need = list(self.model(b).get("gpus", [0]) or [])
+        if not need:                               # a model that declares no GPUs (tests, a CPU engine)
+            return
+        free_mib = int(self.rs["gpu_free_mib"])
+        deadline = time.monotonic() + float(self.rs["gpu_wait_s"])
+        noted = False
+        while True:
+            gpus = query_gpus()
+            busy = [i for i in need if gpus.get(i, {}).get("used_mb", 0) >= free_mib]
+            if not busy:
+                if noted:
+                    log(f"{b.key}: GPUs free again")
+                return
+            holders = [h for h in gpu_holders() if h["gpu"] in busy]
+            desc = "; ".join(f"GPU{h['gpu']} pid {h['pid']} {h['mb'] or '?'} MiB {h['cmd'][:60]}"
+                             for h in holders) or ", ".join(f"GPU{i} {gpus[i]['used_mb']} MiB" for i in busy)
+            b.state, b.note = "waiting-gpu", desc
+            if not noted:
+                log(f"{b.key}: waiting for the GPUs: {desc}")
+                noted = True
+            if time.monotonic() >= deadline:
+                raise Busy(f"the GPUs stayed busy for {self.rs['gpu_wait_s']}s: {desc}", 120)
+            if self.stop_evt.wait(5.0):
+                raise Busy("the router is stopping", 30)
+
+    # ---------------------------------------------------------------- control operations
+    def op_load(self, b: Backend) -> None:
+        self.acquire(b)
+        self.release(b)
+
+    def op_unload(self, b: Backend | None, force: bool = False, reason: str = "") -> str:
+        """Unload `b` (or whatever is loaded). Waits for its running requests."""
+        deadline = time.monotonic() + float(self.rs["unload_wait_s"])
+        with self.cv:
+            while True:
+                target = b or self.owner
+                if target is None or (self.owner is not target and not self.proc_alive(target)):
+                    return "not loaded"
+                if self.swapping is None and (target.inflight == 0 or force):
+                    break
+                if time.monotonic() > deadline:
+                    raise Busy(f"{target.key} is still busy", 30)
+                self.cv.wait(1.0)
+            self.swapping = "unload"
+        try:
+            if self.owner is target or self.probe(target):
+                self._unload(target, reason or "requested")
+        finally:
+            with self.cv:
+                if self.owner is target:
+                    self.owner = None
+                self.swapping = None
+                self.cv.notify_all()
+        return "unloaded"
+
+    def op_enable(self, b: Backend, profile: str | None = None) -> None:
+        m = self.model(b)
+        if profile:
+            if profile not in m["profiles"]:
+                raise Busy(f"{b.key} has no profile {profile!r} ({', '.join(m['profiles'])})", 0, 400)
+            if profile != b.profile:
+                self.op_restart(b, profile)
+        b.enabled = True
+        b.fail_until = 0.0
+        b.error = ""
+        if b.state == "off":
+            b.state = "down"
+        self.open_listener(b)
+        with b.plock:
+            if self.lazy(b) and not self.proc_alive(b):
+                self.spawn(b)
+                b.state = "idle"
+        self.save_state()
+
+    def op_disable(self, b: Backend) -> None:
+        b.enabled = False
+        b.pinned = False
+        with self.cv:
+            self.cv.notify_all()
+        self.op_unload(b, reason="stopped")
+        with b.plock:
+            self.stop_proc(b)
+        self.close_listener(b)
+        b.state = "off"
+        self.save_state()
+
+    def op_restart(self, b: Backend, profile: str | None = None) -> None:
+        m = self.model(b)
+        if profile and profile not in m["profiles"]:
+            raise Busy(f"{b.key} has no profile {profile!r} ({', '.join(m['profiles'])})", 0, 400)
+        was_owner = self.owner is b
+        self.op_unload(b, reason="restart")
+        with b.plock:
+            self.stop_proc(b)
+            if profile:
+                b.profile = profile
+            b.fail_until, b.error = 0.0, ""
+            if b.enabled and self.lazy(b):
+                self.spawn(b)
+                b.state = "idle"
+            elif b.enabled:
+                b.state = "down"
+        self.save_state()
+        if was_owner and b.enabled:
+            threading.Thread(target=self._bg_load, args=(b,), daemon=True).start()
+
+    def _bg_load(self, b: Backend) -> None:
+        try:
+            self.op_load(b)
+        except Busy as e:
+            log(f"{b.key}: background load: {e}")
+
+    def op_reload_registry(self) -> list[str]:
+        reg = sr.load_registry()
+        notes = []
+        with self.cv:
+            self.reg, self.rs = reg, sr.router_settings(reg)
+            for k in reg["models"]:
+                if k not in self.backends:
+                    nb = Backend(k)
+                    nb.profile = reg["models"][k]["default_profile"]
+                    self.backends[k] = nb
+                    notes.append(f"added {k} (stopped; `start {k}` serves it)")
+            gone = [k for k in self.backends if k not in reg["models"]]
+        for k in gone:
+            b = self.backends[k]
+            self.op_disable(b)
+            del self.backends[k]
+            notes.append(f"removed {k}")
+        for b in self.backends.values():
+            if b.profile not in reg["models"][b.key]["profiles"]:
+                notes.append(f"{b.key}: profile {b.profile} is gone; now {reg['models'][b.key]['default_profile']}")
+                b.profile = reg["models"][b.key]["default_profile"]
+            if b.listener and b.listener.server_address[1] != int(reg["models"][b.key]["port"]):
+                self.close_listener(b)
+                notes.append(f"{b.key}: port changed")
+            if b.enabled:
+                self.open_listener(b)
+        self.save_state()
+        return notes
+
+    # ---------------------------------------------------------------- monitor
+    def monitor(self) -> None:
+        last_save = 0.0
+        while not self.stop_evt.wait(3.0):
+            try:
+                self._monitor_once()
+                if time.time() - last_save > 30:
+                    self.tokens.save()
+                    last_save = time.time()
+            except Exception:  # noqa: BLE001 -- the monitor must survive anything
+                log("monitor: " + traceback.format_exc())
+
+    def _monitor_once(self) -> None:
+        now = time.time()
+        for b in list(self.backends.values()):
+            if b.enabled and not b.listener:
+                self.open_listener(b)
+            if b.proc is not None and b.proc.poll() is not None:
+                code = b.proc.returncode
+                b.proc, b.last_exit = None, code
+                log(f"{b.key}: frontend exited with code {code}")
+                with self.cv:
+                    if self.owner is b:
+                        self.owner = None
+                    b.state = "down" if b.enabled else "off"
+                    self.cv.notify_all()
+                if b.enabled and self.lazy(b):
+                    b.respawn_at = now + b.respawn_delay
+                    b.respawn_delay = min(b.respawn_delay * 2, 300)
+            if (b.enabled and self.lazy(b) and b.proc is None and self.swapping != b.key
+                    and now >= b.respawn_at and b.state != "unloading" and b.plock.acquire(blocking=False)):
+                try:
+                    if b.proc is None and b.enabled:
+                        self.spawn(b)
+                        b.state = "idle"
+                except Exception as e:  # noqa: BLE001
+                    b.error = str(e)
+                    b.respawn_at = now + b.respawn_delay
+                    b.respawn_delay = min(b.respawn_delay * 2, 300)
+                    log(f"{b.key}: respawn failed: {e}")
+                finally:
+                    b.plock.release()
+            if self.proc_alive(b) and now - b.proc_started > 600:
+                b.respawn_delay = 5.0
+            due = 5 if b is self.owner else 60
+            if self.proc_alive(b) and now - b.last_metrics > due:
+                self.poll_metrics(b)
+
+        own = self.owner
+        if own is None or self.swapping is not None or own.inflight or own.waiters:
+            return
+        loaded = self.probe(own)
+        if loaded is False:
+            with self.cv:
+                if self.owner is own and own.inflight == 0 and self.swapping is None:
+                    log(f"{own.key}: no longer loaded (engine ended); the GPUs are free")
+                    self.owner = None
+                    own.state = "idle" if self.proc_alive(own) else "down"
+                    own.loaded_since = 0.0
+                    self.cv.notify_all()
+            return
+        idle = self.idle_unload_s(own)
+        if not own.pinned and idle > 0 and now - own.last_used >= idle and not self._others_waiting(own):
+            try:
+                self.op_unload(own, reason=f"idle {idle:.0f}s")
+            except Busy:
+                pass
+        if self.held() and not own.pinned:
+            try:
+                self.op_unload(own, reason="hold")
+            except Busy:
+                pass
+
+    # ---------------------------------------------------------------- status
+    def status(self) -> dict:
+        now = time.time()
+        models = {}
+        for k, b in self.backends.items():
+            m = self.model(b)
+            idle = self.idle_unload_s(b)
+            st = b.state
+            if self.owner is b and self.swapping is None:
+                st = "loaded"
+            models[k] = {
+                "name": m.get("name", k), "model_id": m.get("model_id", k), "names": sr.model_names(k, m),
+                "engine": m["engine"], "port": m["port"], "backend_port": m["backend_port"],
+                "enabled": b.enabled, "profile": b.profile, "default_profile": m["default_profile"],
+                "profile_desc": sr.effective_profile(m, b.profile)["desc"],
+                "profiles": list(m["profiles"]), "pinned": b.pinned, "state": st, "note": b.note,
+                "error": b.error if (b.error and now < b.fail_until + 600) else "",
+                "inflight": b.inflight, "waiting": len(b.waiters), "requests": b.requests,
+                "pid": b.proc.pid if self.proc_alive(b) else None,
+                "frontend_up_s": int(now - b.proc_started) if self.proc_alive(b) else None,
+                "last_exit": b.last_exit, "last_used": int(b.last_used),
+                "loaded_since": int(b.loaded_since) if b.loaded_since else None,
+                "idle_unload_s": idle,
+                "idle_left_s": (max(0, int(idle - (now - b.last_used)))
+                                if self.owner is b and idle > 0 and not b.pinned and not b.inflight else None),
+                "listening": b.listener is not None, "listen_error": b.listen_error,
+                "live": b.live, "gpus": m.get("gpus"),
+            }
+        return {
+            "router": {"version": VERSION, "pid": os.getpid(), "started": int(self.started),
+                       "host": self.rs["host"], "port": self.rs["port"],
+                       "owner": self.owner.key if self.owner else None,
+                       "owner_since_s": int(time.monotonic() - self.owner_since) if self.owner else None,
+                       "swapping": self.swapping,
+                       "hold": ({"until": int(self.hold_until), "reason": self.hold_reason}
+                                if self.held() else None),
+                       "settings": self.rs},
+            "models": models,
+            "tokens": self.tokens.summary(),
+        }
+
+    # ---------------------------------------------------------------- shutdown
+    def shutdown(self) -> None:
+        """Stop every frontend (and so its engine); called once, from the main thread."""
+        self.stop_evt.set()
+        log("router stopping")
+        self.save_state()
+        self.tokens.save()
+        for b in self.backends.values():
+            if self.proc_alive(b):
+                self.poll_metrics(b)
+        self.tokens.save()
+        threads = [threading.Thread(target=self.stop_proc, args=(b,)) for b in self.backends.values()
+                   if self.proc_alive(b)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+
+
+def _rotate(path: str, keep: int = 3, max_bytes: int = 64 << 20) -> None:
+    try:
+        if os.path.getsize(path) < max_bytes:
+            return
+    except OSError:
+        return
+    for i in range(keep - 1, 0, -1):
+        older, newer = f"{path}.{i}", (f"{path}.{i - 1}" if i > 1 else path)
+        if os.path.exists(newer):
+            try:
+                os.replace(newer, older)
+            except OSError:
+                pass
+
+
+def _tail(path: str, n: int = 6) -> str:
+    try:
+        with open(path, errors="replace") as f:
+            lines = [ln.rstrip() for ln in f.readlines()[-n:]]
+        return " | ".join(ln for ln in lines if ln)[-600:]
+    except OSError:
+        return ""
+
+
+# =============================================================================
+# HTTP
+# =============================================================================
+class ProxyServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, addr, router: Router, backend: Backend | None):
+        self.router = router
+        self.backend = backend
+        super().__init__(addr, Handler)
+
+
+STATUS_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Strata router</title>
+<meta http-equiv="refresh" content="5"><style>
+body{font:14px system-ui,sans-serif;margin:2em;background:#111;color:#ddd}table{border-collapse:collapse}
+td,th{padding:4px 12px;border-bottom:1px solid #333;text-align:left}.loaded{color:#6c6}.off{color:#777}
+.err{color:#e66}a{color:#8bf}code{color:#fc6}</style></head><body><h2>Strata router</h2>%s</body></html>"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: ProxyServer
+    server_version = "strata-router/" + VERSION
+
+    def log_message(self, fmt, *args):   # the frontends log requests; the router logs decisions
+        pass
+
+    # ------------------------------------------------------------ plumbing
+    def _client_ip(self) -> str:
+        return self.client_address[0] if self.client_address else ""
+
+    def _loopback(self) -> bool:
+        ip = self._client_ip()
+        return ip.startswith("127.") or ip in ("::1", "::ffff:127.0.0.1")
+
+    def _read_body(self) -> bytes | None:
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            out = bytearray()
+            while True:
+                line = self.rfile.readline(65537)
+                size = int(line.split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    while self.rfile.readline(65537) not in (b"\r\n", b"\n", b""):
+                        pass
+                    return bytes(out)
+                out += self.rfile.read(size)
+                self.rfile.readline(3)
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n > 0 else (b"" if self.command in ("POST", "PUT", "PATCH") else None)
+
+    def _send_json(self, status: int, doc, headers: dict | None = None) -> None:
+        data = json.dumps(doc, indent=1).encode() + b"\n"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, str(v))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _send_busy(self, e: Busy) -> None:
+        # One body both client families read: OpenAI's error.message and Anthropic's type/error.type.
+        err_type = "invalid_request_error" if e.status == 400 else "overloaded_error"
+        self._send_json(e.status, {"type": "error", "error": {"type": err_type, "code": "model_unavailable",
+                                                              "message": str(e)}},
+                        {"Retry-After": e.retry_after} if e.retry_after else None)
+
+    def _send_html(self, status: int, html: str) -> None:
+        data = html.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+    def do_PUT(self):
+        self._handle()
+
+    def do_DELETE(self):
+        self._handle()
+
+    def do_PATCH(self):
+        self._handle()
+
+    def do_HEAD(self):
+        self._handle()
+
+    def do_OPTIONS(self):
+        self._handle()
+
+    # ------------------------------------------------------------ dispatch
+    def _handle(self):
+        try:
+            body = self._read_body()
+        except (ValueError, OSError):
+            self.close_connection = True
+            return
+        router = self.server.router
+        path = urlsplit(self.path).path.rstrip("/") or "/"
+        b = self.server.backend
+        try:
+            if b is None:
+                if path.startswith("/router"):
+                    return self._control(path, body)
+                if path == "/" and self.command in ("GET", "HEAD"):
+                    return self._status_page()
+                if path in ("/health", "/v1/health") and self.command in ("GET", "HEAD"):
+                    return self._send_json(200, {"status": "ok", "service": "strata-router",
+                                                 "owner": router.owner.key if router.owner else None})
+                if path in ("/v1/models", "/models", "/api/tags") and self.command in ("GET", "HEAD"):
+                    return self._models_list(path)
+                b = self._pick_backend(body)
+                if b is None:
+                    return
+            return self._proxy(b, path, body)
+        except Busy as e:
+            self._send_busy(e)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as e:  # noqa: BLE001 -- answer, log, keep serving
+            log(f"{self.command} {self.path}: {traceback.format_exc()}")
+            try:
+                self._send_json(500, {"type": "error", "error": {"type": "api_error", "message": str(e)}})
+            except OSError:
+                self.close_connection = True
+
+    def _foreign_origin(self) -> bool:
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        return bool(origin) and origin.split("://", 1)[-1] != self.headers.get("Host", "")
+
+    def _pick_backend(self, body: bytes | None) -> Backend | None:
+        router = self.server.router
+        name = ""
+        if body:
+            try:
+                doc = json.loads(body)
+                if isinstance(doc, dict):
+                    name = str(doc.get("model") or "")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
+        if not name:
+            name = (parse_qs(urlsplit(self.path).query).get("model") or [""])[0]
+        if name:
+            key = sr.find_model(router.reg, name)
+            if key is None:
+                avail = [sr.model_names(k, m)[0] for k, m in router.reg["models"].items()
+                         if router.backends[k].enabled]
+                self._send_json(404, {"type": "error", "error": {
+                    "type": "not_found_error", "code": "model_not_found",
+                    "message": f"no model {name!r} here; this router serves: {', '.join(avail)}"}})
+                return None
+            return router.backends[key]
+        if router.owner is not None:
+            return router.owner
+        dm = router.rs.get("default_model") or ""
+        key = sr.find_model(router.reg, dm) if dm else None
+        if key is None:
+            self._send_json(400, {"type": "error", "error": {
+                "type": "invalid_request_error", "message": "name a model (\"model\": ...); GET /v1/models lists them"}})
+            return None
+        return router.backends[key]
+
+    def _models_list(self, path: str) -> None:
+        router = self.server.router
+        data, tags = [], []
+        for k, b in router.backends.items():
+            if not b.enabled:
+                continue
+            m = router.model(b)
+            mid = sr.model_names(k, m)[0]
+            loaded = router.owner is b
+            data.append({"id": mid, "object": "model", "created": int(router.started), "owned_by": "strata",
+                         "name": m.get("name", k), "aliases": sr.model_names(k, m)[1:],
+                         "status": {"value": "loaded" if loaded else "unloaded"},
+                         "port": m["port"], "profile": b.profile})
+            tags.append({"name": mid, "model": mid, "modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                         "size": 0, "details": {"family": m.get("name", k)}})
+        if path == "/api/tags":
+            return self._send_json(200, {"models": tags})
+        self._send_json(200, {"object": "list", "data": data})
+
+    def _status_page(self) -> None:
+        router = self.server.router
+        st = router.status()
+        rows = []
+        for k, m in st["models"].items():
+            cls = "loaded" if m["state"] == "loaded" else ("off" if m["state"] == "off" else
+                                                          ("err" if m["error"] else ""))
+            err = f"<br>{html.escape(m['error'][:300])}" if m["error"] else ""
+            note = f"<br>{html.escape(m['note'][:200])}" if m["note"] and m["state"] == "waiting-gpu" else ""
+            rows.append(f"<tr class='{cls}'><td><b>{html.escape(m['name'])}</b><br>"
+                        f"<code>{html.escape(m['model_id'])}</code></td>"
+                        f"<td>:{m['port']}</td><td>{m['state']}{' (pinned)' if m['pinned'] else ''}{err}{note}</td>"
+                        f"<td>{html.escape(m['profile'])}</td>"
+                        f"<td>{m['inflight']} / {m['waiting']}</td></tr>")
+        r = st["router"]
+        hold = f"<p class='err'>GPUs on hold: {r['hold']['reason']}</p>" if r["hold"] else ""
+        body = (f"<p>Owner: <b>{r['owner'] or 'none'}</b> · port {r['port']} picks the model by "
+                f"<code>\"model\"</code> · each model also has its own port.</p>{hold}"
+                "<table><tr><th>model</th><th>port</th><th>state</th><th>profile</th><th>running / waiting</th></tr>"
+                + "".join(rows) + "</table><p><a href='/router/status'>JSON</a> · "
+                "<a href='/v1/models'>/v1/models</a></p>")
+        self._send_html(200, STATUS_PAGE % body)
+
+    # ------------------------------------------------------------ control API
+    def _control(self, path: str, body: bytes | None) -> None:
+        router = self.server.router
+        if path == "/router/status" and self.command in ("GET", "HEAD"):
+            return self._send_json(200, router.status())
+        if not self._loopback() or not secrets.compare_digest(self.headers.get("X-Strata-Control", ""),
+                                                              router.token):
+            return self._send_json(403, {"error": {"message": "control requests: loopback + control token only"}})
+        if self.command != "POST":
+            return self._send_json(405, {"error": {"message": "POST"}})
+        try:
+            req = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            return self._send_json(400, {"error": {"message": "send JSON"}})
+        op = path.removeprefix("/router/")
+        b = None
+        if req.get("model"):
+            key = sr.find_model(router.reg, str(req["model"]))
+            if key is None:
+                return self._send_json(404, {"error": {"message": f"no model {req['model']!r}"}})
+            b = router.backends[key]
+        need_model = {"enable", "disable", "load", "restart", "pin", "profile"}
+        if op in need_model and b is None:
+            return self._send_json(400, {"error": {"message": f"{op}: name a model"}})
+        log(f"control: {op} {json.dumps(req)}")
+        if op == "enable":
+            router.op_enable(b, req.get("profile"))
+            if req.get("load"):
+                router.op_load(b)
+            return self._send_json(200, {"ok": True, "model": b.key, "profile": b.profile})
+        if op == "disable":
+            router.op_disable(b)
+            return self._send_json(200, {"ok": True})
+        if op == "load":
+            if not b.enabled:
+                router.op_enable(b)
+            if req.get("wait", True):
+                router.op_load(b)
+            else:
+                threading.Thread(target=router._bg_load, args=(b,), daemon=True).start()
+            return self._send_json(200, {"ok": True, "owner": router.owner.key if router.owner else None})
+        if op == "unload":
+            r = router.op_unload(b, force=bool(req.get("force")))
+            return self._send_json(200, {"ok": True, "result": r})
+        if op in ("restart", "profile"):
+            prof = req.get("profile")
+            router.op_restart(b, prof)
+            return self._send_json(200, {"ok": True, "profile": b.profile})
+        if op == "pin":
+            b.pinned = bool(req.get("on", True))
+            router.save_state()
+            with router.cv:
+                router.cv.notify_all()
+            if b.pinned and req.get("load", True):
+                threading.Thread(target=router._bg_load, args=(b,), daemon=True).start()
+            return self._send_json(200, {"ok": True, "pinned": b.pinned})
+        if op == "hold":
+            if req.get("on", True):
+                secs = float(req.get("seconds") or 3600)
+                router.hold_until = time.time() + secs
+                router.hold_reason = str(req.get("reason") or "held by strata_manager.py")
+                router.save_state()
+                if req.get("unload", True) and router.owner and not router.owner.pinned:
+                    router.op_unload(router.owner, reason="hold")
+                return self._send_json(200, {"ok": True, "until": int(router.hold_until)})
+            router.hold_until, router.hold_reason = 0.0, ""
+            router.save_state()
+            with router.cv:
+                router.cv.notify_all()
+            return self._send_json(200, {"ok": True})
+        if op == "reload":
+            notes = router.op_reload_registry()
+            return self._send_json(200, {"ok": True, "notes": notes})
+        if op == "poll":
+            for x in router.backends.values():
+                router.poll_metrics(x)
+            router.tokens.save()
+            return self._send_json(200, {"ok": True})
+        return self._send_json(404, {"error": {"message": f"unknown control op {op!r}"}})
+
+    # ------------------------------------------------------------ the proxy
+    def _proxy(self, b: Backend, path: str, body: bytes | None) -> None:
+        router = self.server.router
+        if not b.enabled:
+            raise Busy(f"{b.key} is stopped", 0)
+        if self.command == "POST" and path in LOOPBACK_ONLY_POST and not self._loopback():
+            return self._send_json(403, {"error": {"message": f"{path} only from this machine"}})
+        if self.command == "POST" and (path in UNLOAD_POST or path in LOAD_POST) and self._foreign_origin():
+            return self._send_json(403, {"error": {"message": "load/unload only from this server's own page"}})
+        if self.command == "POST" and path in UNLOAD_POST:
+            r = router.op_unload(b)
+            return self._send_json(200, {"status": r, "model": b.key})
+        if self.command == "POST" and path in LOAD_POST:
+            router.op_load(b)
+            return self._send_json(200, {"status": "loaded", "model": b.key})
+        loads = self.command in ("POST", "PUT", "PATCH") and path not in NONLOAD_POST
+        if not loads and not router.proc_alive(b):
+            # Maya starts by loading, so its frontend is only up once it has been used.
+            if path in ("/health", "/v1/health"):
+                return self._send_json(200, {"status": "ok", "unloaded": True, "model": b.key,
+                                             "note": "not loaded; any request loads it"})
+            if path in ("/v1/models", "/models"):
+                m = router.model(b)
+                return self._send_json(200, {"object": "list", "data": [
+                    {"id": sr.model_names(b.key, m)[0], "object": "model", "owned_by": "strata",
+                     "status": {"value": "unloaded"}}]})
+            owner = router.owner.key if router.owner else "nobody"
+            return self._send_html(503, STATUS_PAGE % (
+                f"<p><b>{router.model(b).get('name', b.key)}</b> is not loaded (the GPUs: {owner}). "
+                f"Any chat request loads it, or <code>strata_manager.py load {b.key}</code>. "
+                "This page reloads every 5 s.</p>"))
+        if loads:
+            router.acquire(b)
+        try:
+            self._forward(b, body)
+        finally:
+            if loads:
+                router.release(b)
+
+    def _forward(self, b: Backend, body: bytes | None) -> None:
+        router = self.server.router
+        port = int(router.model(b)["backend_port"])
+        conn = http.client.HTTPConnection(router.rs["backend_host"], port, timeout=3600)
+        try:
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in HOP_BY_HOP and k.lower() != "content-length"}
+            headers["X-Forwarded-For"] = self._client_ip()
+            headers["X-Forwarded-Proto"] = "http"
+            if body is not None:
+                headers["Content-Length"] = str(len(body))
+            try:
+                conn.request(self.command, self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException) as e:
+                return self._send_json(502, {"type": "error", "error": {
+                    "type": "api_error", "message": f"{b.key}: the model server did not answer: {e}"}})
+            self.send_response_only(resp.status, resp.reason)
+            length = resp.getheader("Content-Length")
+            for k, v in resp.getheaders():
+                if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
+                    continue
+                self.send_header(k, v)
+            no_body = self.command == "HEAD" or resp.status in (204, 304) or 100 <= resp.status < 200
+            chunked = False
+            if no_body:
+                if length is not None:
+                    self.send_header("Content-Length", length)
+            elif length is not None:
+                self.send_header("Content-Length", length)
+            elif self.request_version == "HTTP/1.0":
+                self.close_connection = True      # no chunked encoding: the end of the body is the close
+                self.send_header("Connection", "close")
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+                chunked = True
+            self.end_headers()
+            if no_body:
+                return
+            while True:
+                data = resp.read1(65536) if length is None else resp.read(65536)
+                if not data:
+                    break
+                if chunked:
+                    self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                else:
+                    self.wfile.write(data)
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True      # the client left: closing the upstream ends its generation
+        finally:
+            conn.close()
+
+
+# =============================================================================
+# MAIN
+# =============================================================================
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Strata router: one GPU owner for several model servers")
+    ap.add_argument("--boot", action="store_true",
+                    help="first start after a boot applies the autostart group slot (else the last state)")
+    a = ap.parse_args()
+    if os.geteuid() == 0:
+        print("note: running as root; frontends are still started as", sr.RUN_USER, file=sys.stderr)
+    os.makedirs(sr.LOG_DIR, exist_ok=True)
+    os.makedirs(sr.RUN_DIR, exist_ok=True)
+    _rotate(sr.ROUTER_LOG)
+    try:
+        router = Router(a.boot)
+    except sr.RegistryError as e:
+        log(f"registry: {e}")
+        sys.exit(2)
+    log(f"strata-router {VERSION} starting (pid {os.getpid()}, user {pwd.getpwuid(os.geteuid()).pw_name})")
+
+    def _term(signum, _frame):
+        router.stop_evt.set()                      # the monitor loop returns; main() then shuts down
+
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGINT, _term)
+    router.start_listeners()
+    for b in router.backends.values():
+        if b.enabled and router.lazy(b):
+            try:
+                router.spawn(b)
+                b.state = "idle"
+            except Exception as e:  # noqa: BLE001
+                b.error = str(e)
+                log(f"{b.key}: cannot start: {e}")
+    router.save_state()
+    for k in getattr(router, "_boot_preload", []) or []:
+        if k in router.backends:
+            threading.Thread(target=router._bg_load, args=(router.backends[k],), daemon=True).start()
+    try:
+        router.monitor()
+    finally:
+        router.shutdown()
+        log("router stopped")
+
+
+if __name__ == "__main__":
+    main()

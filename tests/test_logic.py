@@ -1,241 +1,236 @@
-"""Unit tests for the pure logic: where experts go, what loads, what is listed.
+"""Tests for the registry and the router.
 
-    python3 -m unittest discover -s tests
+    python -m pytest tests/ -q          (or: python tests/test_logic.py)
+
+The router tests start the real strata_router.py on free ports with a
+temporary registry whose models run tests/fake_frontend.py: no GPU, no engine.
 """
-from __future__ import annotations
-
+import json
 import os
-import struct
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import model_lib as ml                 # noqa: E402
-import strata_manager as sm            # noqa: E402
-import strata_profiles as sp           # noqa: E402
-
-G = sp.GIB
-
-
-def _table(gate="IQ3_XXS", down="IQ4_XS", layers=3, **meta):
-    t = ml.GgufTable(arch="qwen35moe")
-    t.meta = {"general.architecture": "qwen35moe", "qwen35moe.attention.key_length": 256,
-              "qwen35moe.ssm.state_size": 128, "qwen35moe.ssm.conv_kernel": 4,
-              "qwen35moe.expert_count": 256, "qwen35moe.expert_used_count": 8,
-              "qwen35moe.embedding_length": 3072, "qwen35moe.block_count": 49,
-              "qwen35moe.nextn_predict_layers": 1, "qwen35moe.full_attention_interval": 4,
-              "qwen35moe.attention.head_count_kv": 2, **meta}
-    for i in range(layers):
-        g = gate[i] if isinstance(gate, list) else gate
-        d = down[i] if isinstance(down, list) else down
-        t.tensors[f"blk.{i}.ffn_gate_exps.weight"] = (ml.GGML_IDS[g], 100)
-        t.tensors[f"blk.{i}.ffn_up_exps.weight"] = (ml.GGML_IDS[g], 100)
-        t.tensors[f"blk.{i}.ffn_down_exps.weight"] = (ml.GGML_IDS[d], 100)
-        t.tensors[f"blk.{i}.attn_qkv.weight"] = (8, 10)
-    return t
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+_TMP = tempfile.mkdtemp(prefix="strata-mgr-test-")
+os.environ["STRATA_MGR_DIR"] = _TMP
+os.environ["STRATA_MGR_LOG_DIR"] = os.path.join(_TMP, "logs")
+os.environ["STRATA_MGR_USER"] = "root" if os.geteuid() == 0 else os.environ.get("USER", "")
+import strata_registry as sr  # noqa: E402
 
 
-class Compat(unittest.TestCase):
-    def test_supported_layout_loads(self):
-        c = ml.strata_compat(_table())
-        self.assertTrue(c.ok, c.problems)
-        self.assertEqual(c.layers, 3)
-        self.assertEqual(c.expert_bytes, 900)
-        self.assertEqual(c.dense_bytes, 30)
-
-    def test_q4k_down_is_refused_per_layer(self):
-        # Unsloth's UD-Q4_K_XL: Q4_K is a gate/up type but not a down type.
-        c = ml.strata_compat(_table(gate="Q4_K", down=["Q4_K", "Q5_K", "Q4_K"]))
-        self.assertFalse(c.ok)
-        self.assertEqual(ml.summarize_problems(c.problems),
-                         ["down Q4_K is not a type the expert kernels take (2 layers: 0,2)"])
-
-    def test_iq1s_gate_is_refused(self):
-        self.assertFalse(ml.strata_compat(_table(gate="IQ1_S")).ok)
-
-    def test_other_architecture_names_the_reason(self):
-        t = _table()
-        t.arch = "llama"
-        c = ml.strata_compat(t)
-        self.assertFalse(c.ok)
-        self.assertIn("no Strata engine path", c.problems[0])
-
-    def test_geometry_guard(self):
-        c = ml.strata_compat(_table(**{"qwen35moe.attention.key_length": 128}))
-        self.assertFalse(c.ok)
-
-    def test_kv_per_token_matches_strata_doc(self):
-        # QWEN36.md: 45 KB/token for Qwen3.6-35B-A3B (40 layers + 1 MTP, interval 4)
-        t = _table(**{"qwen35moe.block_count": 41})
-        self.assertEqual(sp.kv_bytes_per_token(t), 11 * 2 * 2 * 256 * 4)
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
-class Tiers(unittest.TestCase):
-    def plan(self, experts, peer=32 * G, ram=20 * G, file_=True, ctx=32768):
-        return sp.plan_tiers(experts * G, 6 * G, G, ctx * 53248, 32 * G, peer, ram, file_)
+class RegistryTests(unittest.TestCase):
+    def test_set_arg(self):
+        a = ["--pack", "/p", "--experts", "5", "--vision", "on", "--lazy"]
+        self.assertEqual(sr.set_arg(a, "--experts", "6")[3], "6")
+        self.assertNotIn("--vision", sr.set_arg(a, "--vision", None))
+        self.assertEqual(sr.set_arg(a, "--vision", None), ["--pack", "/p", "--experts", "5", "--lazy"])
+        self.assertEqual(sr.set_arg(a, "--new", True)[-1], "--new")
+        self.assertEqual(sr.set_arg(a, "--lazy", None), a[:-1])
+        self.assertEqual(sr.get_arg(a, "--experts"), "5")
+        self.assertIs(sr.get_arg(a, "--lazy"), True)
 
-    def test_one_gpu(self):
-        self.assertEqual(self.plan(18).mode, "one-gpu")
+    def test_find_model(self):
+        reg = sr.default_registry()
+        self.assertEqual(sr.find_model(reg, "deepseek-v4.1-flash"), "deepseek")
+        self.assertEqual(sr.find_model(reg, "GLM-5.3-Flash"), "glm")
+        self.assertEqual(sr.find_model(reg, "strata/qwen3.8-flash-next:latest"), "flashnext")
+        self.assertIsNone(sr.find_model(reg, "claude-sonnet"))
 
-    def test_peer_when_one_card_is_short(self):
-        p = self.plan(48)
-        self.assertEqual(p.mode, "peer")
-        self.assertEqual(p.main_experts + p.peer_experts, 48 * G)
-        self.assertEqual(p.host_experts, 0)
+    def test_default_registry_validates(self):
+        sr.validate(sr.default_registry())
 
-    def test_no_peer_card_falls_to_hybrid(self):
-        p = self.plan(48, peer=None, ram=200 * G)
-        self.assertEqual(p.mode, "hybrid")
+    def test_port_clash(self):
+        reg = sr.default_registry()
+        reg["models"]["glm"]["backend_port"] = reg["models"]["deepseek"]["port"]
+        with self.assertRaises(sr.RegistryError):
+            sr.validate(reg)
 
-    def test_bigger_than_vram_and_ram_needs_the_file(self):
-        p = self.plan(117)
-        self.assertEqual(p.mode, "hybrid-file")
-        self.assertGreater(p.vram_share, 0.3)
-        self.assertLess(p.vram_share, 0.6)
+    def test_profile_chain_and_run_config(self):
+        cfgp = os.path.join(_TMP, "base.json")
+        with open(cfgp, "w") as f:
+            json.dump({"exe": "/bin/true", "args": ["--experts", "5", "--x", "1"], "env": {"A": "1"},
+                       "port": 1, "host": "h", "log": "/old.log"}, f)
+        m = {"engine": "e", "port": 1, "backend_port": 2, "default_profile": "a", "gpus": [0, 1],
+             "profiles": {"a": {"config": cfgp, "desc": "base"},
+                          "b": {"extends": "a", "set_args": {"--experts": "6"}, "env": {"B": "2"}},
+                          "c": {"extends": "b", "set_args": {"--x": None}, "env": {"A": None}, "desc": "c"}}}
+        cfg = sr.build_run_config("k", m, "c")
+        self.assertEqual(cfg["args"], ["--experts", "6"])
+        self.assertEqual(cfg["env"], {"B": "2"})
+        self.assertNotIn("port", cfg)
+        self.assertEqual(cfg["log"], sr.engine_log_path("k"))
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertIn("localhost", cfg["allowed_hosts"])
+        self.assertEqual(sr.effective_profile(m, "b")["desc"], "base")
+        m["profiles"]["a"]["extends"] = "c"
+        with self.assertRaises(sr.RegistryError):
+            sr.profile_chain(m, "b")
 
-    def test_without_the_file_it_does_not_fit(self):
-        self.assertEqual(self.plan(117, file_=False).mode, "no-fit")
 
-    def test_huge_context_leaves_no_room(self):
-        self.assertEqual(self.plan(10, ctx=600_000).mode, "no-fit")
+class TokenBookTests(unittest.TestCase):
+    def test_identity(self):
+        import strata_router as rt
+        book = rt.TokenBook()
+        book.doc = {"models": {}, "hours": {}, "days": {}}
+        book.sample("m", 1, {"since": 1, "prompt_tokens": 100, "output_tokens": 10})
+        book.sample("m", 1, {"since": 1, "prompt_tokens": 150, "output_tokens": 30})
+        self.assertEqual((book.doc["models"]["m"]["in"], book.doc["models"]["m"]["out"]), (150, 30))
+        book.sample("m", 2, {"since": 2, "prompt_tokens": 5, "output_tokens": 1})    # a new process
+        self.assertEqual((book.doc["models"]["m"]["in"], book.doc["models"]["m"]["out"]), (155, 31))
+        self.assertEqual(book.summary()["windows"]["24h"], [155, 31])
 
 
-class Profiles(unittest.TestCase):
-    def test_round_trip(self):
-        profs = {"default": sp.Profile(name="default", variant="ST-IQ3X4", context=65536,
-                                       peer_gpu="1", sampling={"temperature": 0.6, "top_k": 20},
-                                       note='quote " and backslash \\'),
-                 "stream": sp.Profile(name="stream", offload=True, numa="interleave", env={"X": "1"},
-                                      args=["--hybrid-rows", "64"])}
-        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
-            f.write(sp.dump_profiles(profs, "header\nline two"))
+class RouterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.makedirs(sr.CONFIG_DIR, exist_ok=True)
+        cls.ports = {"router": free_port(), "a": free_port(), "b": free_port(), "a_be": free_port(),
+                     "b_be": free_port()}
+        for k, api in (("a", "strata"), ("b", "maya")):
+            with open(os.path.join(sr.CONFIG_DIR, f"{k}.json"), "w") as f:
+                json.dump({"exe": "/bin/true", "args": [], "model_name": f"model-{k}", "api": api}, f)
+        reg = {"router": {"port": cls.ports["router"], "host": "127.0.0.1", "swap_grace_s": 1, "idle_unload_s": 4,
+                          "queue_timeout_s": 30, "default_model": "a"},
+               "engines": {e: {"python": sys.executable, "server": [os.path.join(HERE, "fake_frontend.py")],
+                               "engine_arg": "fake", "api": e, "cwd": HERE} for e in ("strata", "maya")},
+               "models": {k: {"name": f"Model {k.upper()}", "model_id": f"model-{k}", "engine": api,
+                              "port": cls.ports[k], "backend_port": cls.ports[f"{k}_be"], "gpus": [],
+                              "default_profile": "p",
+                              "profiles": {"p": {"config": f"configs/{k}.json"},
+                                           "q": {"extends": "p", "set_args": {"--x": "1"}}}}
+                          for k, api in (("a", "strata"), ("b", "maya"))}}
+        sr.save_registry(reg)
+        cls.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "strata_router.py")],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                cls.status()
+                break
+            except OSError:
+                time.sleep(0.2)
+        with open(sr.CONTROL_TOKEN_FILE) as f:
+            cls.token = f.read().strip()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(30)
+
+    @classmethod
+    def status(cls):
+        with urllib.request.urlopen(f"http://127.0.0.1:{cls.ports['router']}/router/status", timeout=5) as r:
+            return json.loads(r.read())
+
+    def post(self, port, path, body, headers=None, timeout=30):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
         try:
-            back = sp.load_profiles(f.name)
-        finally:
-            os.unlink(f.name)
-        self.assertEqual(back, profs)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
 
-    def test_unknown_key_is_an_error(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
-            f.write("[default]\npeer_gpus = \"1\"\n")
-        try:
-            with self.assertRaises(ValueError):
-                sp.load_profiles(f.name)
-        finally:
-            os.unlink(f.name)
+    def ctl(self, op, **kw):
+        return self.post(self.ports["router"], f"/router/{op}", kw, {"X-Strata-Control": self.token})
 
-    def test_legacy_expert_file_key_means_offload(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
-            f.write("[stream]\nexpert_file = true\n")
-        try:
-            self.assertTrue(sp.load_profiles(f.name)["stream"].offload)
-        finally:
-            os.unlink(f.name)
+    def chat(self, port, model="x", content="hi"):
+        return self.post(port, "/v1/chat/completions",
+                         {"model": model, "messages": [{"role": "user", "content": content}]})
 
-    def test_bad_numa_is_an_error(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as f:
-            f.write("[x]\nnuma = \"both\"\n")
-        try:
-            with self.assertRaises(ValueError):
-                sp.load_profiles(f.name)
-        finally:
-            os.unlink(f.name)
+    def test_1_routing_and_swap(self):
+        s, d = self.chat(self.ports["a"])
+        self.assertEqual((s, d["model"]), (200, "model-a"))
+        self.assertEqual(self.status()["router"]["owner"], "a")
+        s, d = self.chat(self.ports["router"], "model-b")
+        self.assertEqual((s, d["model"]), (200, "model-b"))
+        self.assertEqual(self.status()["router"]["owner"], "b")
+        s, d = self.chat(self.ports["router"], "nope")
+        self.assertEqual(s, 404)
+        s, d = self.chat(self.ports["router"], "")         # no model: the loaded one
+        self.assertEqual(d["model"], "model-b")
 
-    def test_tiers_label(self):
-        self.assertEqual(sp.Profile(gpu="0", peer_gpu="1", offload=True).tiers(), "GPU0+GPU1+ram/nvme")
+    def test_2_waits_for_running_request(self):
+        self.chat(self.ports["a"])
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=self.chat(self.ports["a"], content="slow")))
+        t.start()
+        time.sleep(0.5)
+        t0 = time.time()
+        s, d = self.chat(self.ports["b"])
+        t.join()
+        self.assertEqual(out["r"][0], 200, "the running request on A finished")
+        self.assertEqual(s, 200)
+        self.assertGreater(time.time() - t0, 1.0, "B waited for A's turn")
 
+    def test_3_pin_and_hold(self):
+        self.ctl("pin", model="a", on=True)
+        time.sleep(1.5)
+        s, d = self.chat(self.ports["b"])
+        self.assertEqual(s, 503)
+        self.assertIn("pinned", d["error"]["message"])
+        self.ctl("pin", model="a", on=False)
+        s, _ = self.ctl("hold", on=True, seconds=60, reason="unit test")
+        self.assertEqual(s, 200)
+        s, d = self.chat(self.ports["a"])
+        self.assertEqual(s, 503)
+        self.ctl("hold", on=False)
+        self.assertEqual(self.chat(self.ports["a"])[0], 200)
 
-class Overrides(unittest.TestCase):
-    def test_fields_env_and_args(self):
-        p = sp.Profile(args=["--hybrid-rows", "128"])
-        for item in ("context=16384", "offload=yes", "peer_gpu=off", "expert_vram_gib=12.5",
-                     "env.STRATA_Q36_CHUNK=512", "arg.--hybrid-rows=32", "arg.--no-graph="):
-            sm._apply_override(p, item)
-        self.assertEqual((p.context, p.offload, p.peer_gpu, p.expert_vram_gib),
-                         (16384, True, "", 12.5))
-        self.assertEqual(p.env, {"STRATA_Q36_CHUNK": "512"})
-        self.assertEqual(p.args, ["--hybrid-rows", "32", "--no-graph"])
+    def test_4_control_needs_token(self):
+        s, _ = self.post(self.ports["router"], "/router/unload", {})
+        self.assertEqual(s, 403)
 
-    def test_unknown_key_dies(self):
-        with self.assertRaises(SystemExit):
-            sm._apply_override(sp.Profile(), "peer_gpus=1")
+    def test_5_idle_unload(self):
+        self.chat(self.ports["a"])
+        deadline = time.time() + 20
+        while time.time() < deadline and self.status()["router"]["owner"]:
+            time.sleep(0.5)
+        self.assertIsNone(self.status()["router"]["owner"])
 
-    def test_vary_is_a_cartesian_product(self):
-        self.assertEqual(sm._vary_combos(["mtp=0,2", "numa=|interleave"]),
-                         [["mtp=0", "numa="], ["mtp=0", "numa=interleave"],
-                          ["mtp=2", "numa="], ["mtp=2", "numa=interleave"]])
-        self.assertEqual(sm._vary_combos([]), [[]])
+    def test_6_profile_restart_and_disable(self):
+        s, d = self.ctl("restart", model="a", profile="q")
+        self.assertEqual((s, d["profile"]), (200, "q"))
+        self.assertEqual(self.chat(self.ports["a"])[0], 200)
+        self.ctl("disable", model="b")
+        with self.assertRaises(OSError):
+            self.chat(self.ports["b"])
+        self.ctl("enable", model="b")
+        time.sleep(0.5)
+        self.assertEqual(self.chat(self.ports["b"])[0], 200)
 
+    def test_7_host_header_passes_through(self):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.ports['a']}/whoami", headers={"Host": "aibox:1234"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read())
+        self.assertEqual(d["host"], "aibox:1234")
+        self.assertEqual(d["xff"], "127.0.0.1")
 
-def _gguf(path, arch="qwen35moe"):
-    """A minimal valid GGUF: one string KV, one tensor."""
-    def s(x):
-        b = x.encode()
-        return struct.pack("<Q", len(b)) + b
-    kv = s("general.architecture") + struct.pack("<I", 8) + s(arch)
-    ti = s("blk.0.ffn_gate_exps.weight") + struct.pack("<I", 1) + struct.pack("<Q", 32) \
-        + struct.pack("<IQ", 8, 0)
-    head = struct.pack("<IIQQ", 0x46554747, 3, 1, 1) + kv + ti
-    pad = (-len(head)) % 32
-    with open(path, "wb") as f:
-        f.write(head + b"\0" * pad + b"\x01" * 34)
-
-
-class Scanning(unittest.TestCase):
-    def test_st_tag_is_a_variant(self):
-        self.assertEqual(ml._variant_of("", "Ornith-1.5-122B-ST-IQ3X4.gguf"), "ST-IQ3X4")
-        self.assertEqual(ml._variant_of("UD-Q4_K_XL", "M-UD-Q4_K_XL-00001-of-00003.gguf"), "UD-Q4_K_XL")
-
-    def test_table_reads_types_and_sizes(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = os.path.join(d, "m-Q8_0.gguf")
-            _gguf(p)
-            t = ml.gguf_table([p])
-            self.assertEqual(t.arch, "qwen35moe")
-            self.assertEqual(t.tensors["blk.0.ffn_gate_exps.weight"], (8, 34))
-
-    def _repo(self, hub, repo, snaps):
-        """snaps: {revision: [files]}; the first revision is refs/main."""
-        base = os.path.join(hub, "hub", "models--" + repo.replace("/", "--"))
-        for rev, files in snaps.items():
-            for name in files:
-                p = os.path.join(base, "snapshots", rev, name)
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                _gguf(p)
-        os.makedirs(os.path.join(base, "refs"), exist_ok=True)
-        with open(os.path.join(base, "refs", "main"), "w") as f:
-            f.write(next(iter(snaps)))
-
-    def test_older_snapshot_quants_are_listed(self):
-        with tempfile.TemporaryDirectory() as a:
-            self._repo(a, "u/M-GGUF", {"new": ["M-IQ3_XXS.gguf"], "old": ["Q4_K_M/M-Q4_K_M-00001-of-00001.gguf"]})
-            m = ml.scan_all([a])[0]
-            self.assertEqual(sorted(m.variants), ["IQ3_XXS", "Q4_K_M"])
-            self.assertTrue(ml.variant_files(m, "Q4_K_M")[0].endswith("M-Q4_K_M-00001-of-00001.gguf"))
-
-    def test_second_cache_quant_keeps_its_own_snapshot(self):
-        # The merge must keep a quant from the second cache's *older* snapshot.
-        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-            self._repo(a, "u/M-GGUF", {"r1": ["M-Q8_0.gguf"]})
-            self._repo(b, "u/M-GGUF", {"r2": ["M-IQ3_XXS.gguf"], "r0": ["M-Q4_K_M.gguf"]})
-            ms = ml.scan_all([a, b])
-            self.assertEqual(len(ms), 1)
-            m = ms[0]
-            self.assertEqual(sorted(m.variants), ["IQ3_XXS", "Q4_K_M", "Q8_0"])
-            for v in m.variants:
-                f = ml.variant_files(m, v)
-                self.assertTrue(f and os.path.exists(f[0]), v)
-
-    def test_local_models_folder(self):
-        with tempfile.TemporaryDirectory() as d:
-            os.makedirs(os.path.join(d, "Big"))
-            _gguf(os.path.join(d, "Big", "Big-ST-IQ3X4.gguf"))
-            ms = ml.scan_all([], d)
-            self.assertEqual(ms[0].repo_id, "local/Big")
-            self.assertEqual(list(ms[0].variants), ["ST-IQ3X4"])
+    def test_8_stream_and_tokens(self):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.ports['a']}/v1/chat/completions",
+                                     data=json.dumps({"model": "x", "stream": True, "messages": []}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            lines = [ln for ln in r if ln.startswith(b"data:")]
+        self.assertEqual(len(lines), 6)
+        self.ctl("poll")
+        self.assertGreater(self.status()["tokens"]["all"][1], 0)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)
