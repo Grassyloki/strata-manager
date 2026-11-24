@@ -691,8 +691,21 @@ STATE_COLORS = {"loaded": _C_GREEN, "loading": _C_CYAN, "starting": _C_CYAN, "wa
                 "unloading": _C_YELLOW, "idle": 0, "down": _C_DIM, "off": _C_DIM, "error": _C_RED}
 
 
+def _at_once(m: dict) -> str:
+    """'2 at once', with a pending restart or a Strata engine that took fewer slots than asked."""
+    n = m.get("parallel") or 1
+    out = f"{n} at once"
+    run = m.get("parallel_running")
+    if run is not None and run != n:
+        out += f" (running {run} until a restart)"
+    took = (m.get("live") or {}).get("parallel")
+    if m.get("state") == "loaded" and isinstance(took, int) and took and took != (run or n):
+        out += f" (engine took {took})"
+    return out
+
+
 def _model_line(k: str, m: dict) -> str:
-    bits = [f"{m['state']:<11}"]
+    bits = [f"{m['state']:<11}", _at_once(m)]
     if m["pinned"]:
         bits.append("pinned")
     if m["inflight"] or m["waiting"]:
@@ -978,7 +991,7 @@ def cmd_settings(args):
     e = reg["engines"][m["engine"]]
     try:
         cfg = sr.build_run_config(key, m, prof, sr.router_settings(reg)["allowed_hosts"],
-                                  "<backend.key>" if _key_required(reg) else "")
+                                  "<backend.key>" if _key_required(reg) else "", reg=reg)
     except sr.RegistryError as ex:
         _die(str(ex))
     argv = sr.frontend_argv(reg, key, prof, sr.run_config_path(key))
@@ -1018,6 +1031,95 @@ def cmd_reload(args):
     _need_router()
     notes = _ctl("reload").get("notes") or []
     print("  registry reloaded" + ("".join(f"\n  - {n}" for n in notes)))
+
+
+def _parallel_cell(reg: dict, k: str, sm: dict) -> str:
+    """'2 at once', '2 at once (running 1 until a restart)' or '2 at once, engine took 1': asked, what the
+    frontend started with, and what a Strata engine reports it took (fewer when the slots do not fit in VRAM)."""
+    try:
+        n = sr.parallel_for(reg, k, sm.get("profile") or reg["models"][k]["default_profile"])
+    except (sr.RegistryError, KeyError):
+        return "?"
+    out = f"{n} at once"
+    run = sm.get("parallel_running")
+    if run is not None and run != n:
+        out += f" (running {run} until a restart)"
+    took = (sm.get("live") or {}).get("parallel")
+    if sm.get("state") == "loaded" and isinstance(took, int) and took and took != (run or n):
+        out += f", engine took {took}"
+    return out
+
+
+def _apply_parallel(reg: dict, keys: list[str], now: bool) -> None:
+    """After a parallel change: re-read the registry, restart the idle frontends so their next load runs it;
+    a loaded model restarts only with now (it reloads at once, ~30-50 s)."""
+    st = _status()
+    if not st:
+        print("  the router is not running: the setting applies when it starts")
+        return
+    _ctl("reload")
+    for k in keys:
+        sm = st["models"].get(k) or {}
+        want = sr.parallel_for(reg, k, sm.get("profile") or reg["models"][k]["default_profile"])
+        if sm.get("parallel_running") in (None, want):
+            continue                                   # no frontend running, or already that
+        if st["router"]["owner"] == k or sm.get("state") in ("loading", "starting"):
+            if now:
+                print(f"  {k}: restarting (it reloads with {want} at once)")
+                _ctl("restart", model=k)
+            else:
+                print(f"  {k} is loaded: the change applies at its next start (`restart {k}`, or --now)")
+        else:
+            _ctl("restart", model=k)
+            print(f"  {k}: frontend restarted (not loaded; its next load runs {want} at once)")
+
+
+def cmd_parallel(args):
+    reg = _reg()
+    rs = sr.router_settings(reg)
+    if args.default is not None:
+        reg.setdefault("router", {})["parallel"] = args.default
+        sr.validate(reg)
+        _save_registry(reg)
+        print(f"  default: {args.default} request(s) at once for every model without its own setting")
+        _apply_parallel(reg, list(reg["models"]), args.now)
+        return
+    if args.model:
+        key = _model_key(reg, args.model)
+        m = reg["models"][key]
+        if args.n is None:
+            _die("give a number 1..8, or `default` to follow router.parallel")
+        target = m
+        if args.profile:
+            if args.profile not in m["profiles"]:
+                _die(f"{key} has no profile {args.profile!r}")
+            target = m["profiles"][args.profile]
+        if args.n == "default":
+            target.pop("parallel", None)
+        else:
+            try:
+                target["parallel"] = int(args.n)
+            except ValueError:
+                _die("give a number 1..8, or `default`")
+        try:
+            sr.validate(reg)
+        except sr.RegistryError as e:
+            _die(str(e))
+        _save_registry(reg)
+        where = f"{key}/{args.profile}" if args.profile else key
+        print(f"  {where}: " + ("follows the default" if args.n == "default" else f"{args.n} request(s) at once"))
+        _apply_parallel(reg, [key], args.now)
+        return
+    st = (_status() or {}).get("models", {})
+    print(f"  Requests each engine runs at once (default {rs['parallel']}; 1 = one at a time, the rest queue)\n")
+    for k, m in reg["models"].items():
+        sm = st.get(k) or {}
+        prof = sm.get("profile") or m["default_profile"]
+        src = sr.parallel_source(reg, k, prof)
+        how = reg["engines"][m["engine"]].get("parallel_arg") or '"parallel" (run config)'
+        print(f"  {m.get('name', k)[:25]:<25} {prof:<12} {_parallel_cell(reg, k, sm):<28} "
+              f"from {src:<8} engine: {how}")
+    print("\n  `parallel MODEL N [--profile P] [--now]`, `parallel MODEL default`, `parallel --default N`")
 
 
 # =============================================================================
@@ -1271,6 +1373,59 @@ def _bench_one(port: int, model: str, runs: int, warmup: int, max_tokens: int, p
     return out
 
 
+def _bench_concurrent(port: int, model: str, clients: int, max_tokens: int, extra: dict) -> dict:
+    """`clients` requests sent at the same moment (distinct prompts, so no shared prefix): combined output
+    tok/s over the wall time from the first send to the last token, each stream's decode rate, first-token waits."""
+    import threading
+    prompts = list(BENCH_PROMPTS.values())
+    res: list = [None] * clients
+    gate = threading.Barrier(clients)
+
+    def one(i: int) -> None:
+        tag = f"[{os.urandom(4).hex()}] "                 # a new prompt each time: no prefix cache across runs
+        gate.wait()
+        try:
+            res[i] = _stream_chat(port, model, tag + prompts[i % len(prompts)], max_tokens, extra=extra)
+        except (RuntimeError, OSError) as e:
+            res[i] = e
+
+    th = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(clients)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    errs = [r for r in res if isinstance(r, BaseException)]
+    if errs:
+        raise RuntimeError(f"{len(errs)} of {clients} requests failed: {errs[0]}")
+    t0 = min(r["start"] for r in res)
+    t1 = max((r["times"][-1] if r["times"] else r["start"]) for r in res)
+    toks = [int((r["usage"] or {}).get("completion_tokens") or len(r["times"])) for r in res]
+    ttft = sorted(r["ttft"] for r in res)
+    return {"clients": clients, "tokens": sum(toks), "wall_s": round(t1 - t0, 2),
+            "aggregate_tps": round(sum(toks) / max(1e-6, t1 - t0), 2),
+            "per_stream_tps": round(statistics.median(_decode_tps(r) for r in res), 2),
+            "slowest_stream_tps": round(min(_decode_tps(r) for r in res), 2),
+            "ttft_median": round(statistics.median(ttft), 2), "ttft_max": round(ttft[-1], 2)}
+
+
+def _bench_concurrency(port: int, model: str, levels: list[int], runs: int, max_tokens: int,
+                       thinking: bool) -> list[dict]:
+    extra = {} if thinking else NO_THINK
+    out = []
+    for c in levels:
+        rs = []
+        for i in range(max(1, runs)):
+            r = _bench_concurrent(port, model, c, max_tokens, extra)
+            rs.append(r)
+            print(f"    {c} at once, run {i + 1}: {r['aggregate_tps']:6.1f} tok/s combined, "
+                  f"{r['per_stream_tps']:.1f} per stream (slowest {r['slowest_stream_tps']:.1f}), "
+                  f"first token {r['ttft_median']:.2f}s median / {r['ttft_max']:.2f}s max", flush=True)
+        med = {k: round(statistics.median(x[k] for x in rs), 2)
+               for k in ("aggregate_tps", "per_stream_tps", "slowest_stream_tps", "ttft_median", "ttft_max")}
+        out.append({"clients": c, **med, "runs": rs})
+    return out
+
+
 def cmd_benchmark(args):
     reg = _reg()
     keys = [_model_key(reg, x) for x in args.model]
@@ -1302,11 +1457,23 @@ def cmd_benchmark(args):
             print(f"    loaded ({time.time() - t0:.0f}s)")
             ctx = next((e.get("context_length") for e in _models_doc().get("data", [])
                         if e.get("id") == sr.model_names(key, m)[0]), None)
+            par = (_status() or {}).get("models", {}).get(key, {})
+            par = {"asked": par.get("parallel_running") or par.get("parallel"),
+                   "engine": (par.get("live") or {}).get("parallel")}
+            print(f"    requests at once: {par['asked']}" + (f" (engine took {par['engine']})" if par["engine"] else ""))
             try:
-                results[label] = _bench_one(m["port"], sr.model_names(key, m)[0], args.runs, args.warmup,
-                                            args.max_tokens, args.prompt_tokens, args.thinking, ctx,
-                                            args.long_max_tokens)
-                results[label].update({"model": key, "profile": p, "context": ctx})
+                name = sr.model_names(key, m)[0]
+                if args.no_decode:
+                    for i in range(args.warmup):
+                        _stream_chat(m["port"], name, BENCH_PROMPTS["chat"], 64, extra={} if args.thinking else NO_THINK)
+                    results[label] = {"classes": {}, "long": []}
+                else:
+                    results[label] = _bench_one(m["port"], name, args.runs, args.warmup, args.max_tokens,
+                                                args.prompt_tokens, args.thinking, ctx, args.long_max_tokens)
+                if args.concurrency:
+                    results[label]["concurrency"] = _bench_concurrency(m["port"], name, args.concurrency, args.runs,
+                                                                       args.max_tokens, args.thinking)
+                results[label].update({"model": key, "profile": p, "context": ctx, "parallel": par})
             except (RuntimeError, OSError) as e:
                 print(f"    FAILED: {e}")
                 results[label] = {"model": key, "profile": p, "context": ctx, "error": str(e)}
@@ -1316,13 +1483,26 @@ def cmd_benchmark(args):
             if cur and cur != p0:
                 print(f"\n  back to profile {p0} for {key}")
                 _ctl("restart", model=key, profile=p0)
-    print(f"\n  decode tok/s (median of {args.runs}, {args.max_tokens} tokens"
-          f"{', thinking on' if args.thinking else ', temperature 0, thinking off'})")
-    print(f"  {'':<16} {'context':>8} {'code':>7} {'chat':>7} {'agent':>7}")
-    for lab, r in results.items():
-        c = r.get("classes", {})
-        print(f"  {lab:<16} {r.get('context') or '?':>8} " + " ".join(f"{c.get(k, 0):>7.1f}" for k in BENCH_PROMPTS)
-              + (f"   ERROR {r['error']}" if r.get("error") else ""))
+    if not args.no_decode:
+        print(f"\n  decode tok/s (median of {args.runs}, {args.max_tokens} tokens"
+              f"{', thinking on' if args.thinking else ', temperature 0, thinking off'})")
+        print(f"  {'':<16} {'context':>8} {'code':>7} {'chat':>7} {'agent':>7}")
+        for lab, r in results.items():
+            c = r.get("classes", {})
+            print(f"  {lab:<16} {r.get('context') or '?':>8} " + " ".join(f"{c.get(k, 0):>7.1f}" for k in BENCH_PROMPTS)
+                  + (f"   ERROR {r['error']}" if r.get("error") else ""))
+    if args.concurrency:
+        print(f"\n  requests at once ({args.max_tokens} tokens each, median of {max(1, args.runs)}): "
+              "combined tok/s / per stream / first token median")
+        print(f"  {'':<16} {'at once':>7} " + " ".join(f"{str(c) + ' clients':>24}" for c in args.concurrency))
+        for lab, r in results.items():
+            cells = []
+            for c in args.concurrency:
+                x = next((y for y in r.get("concurrency", []) if y["clients"] == c), None)
+                cells.append("-" if not x else
+                             f"{x['aggregate_tps']:.0f} / {x['per_stream_tps']:.0f} / {x['ttft_median']:.1f}s")
+            print(f"  {lab:<16} {str((r.get('parallel') or {}).get('asked') or '?'):>7} "
+                  + " ".join(f"{c:>24}" for c in cells) + (f"   ERROR {r['error']}" if r.get("error") else ""))
     if args.prompt_tokens:
         print(f"\n  long prompts: prefill tok/s (time to first token) / decode tok/s after it ({args.long_max_tokens} tokens)")
         print(f"  {'':<16} " + " ".join(f"{('~' + _k(w)):>24}" for w in args.prompt_tokens))
@@ -1337,6 +1517,7 @@ def cmd_benchmark(args):
     path = os.path.join(sr.BENCH_DIR, f"{'+'.join(keys)}-{time.strftime('%Y%m%d-%H%M%S')}.json")
     sr.write_json(path, {"models": keys, "time": int(time.time()), "runs": args.runs, "max_tokens": args.max_tokens,
                          "prompt_tokens": args.prompt_tokens, "long_max_tokens": args.long_max_tokens,
+                         "concurrency": args.concurrency,
                          "results": results})
     _chown_run_user(path)
     print(f"\n  saved {path}")
@@ -1405,7 +1586,7 @@ def cmd_doctor(args):
     for k, m in reg["models"].items():
         for pn in m["profiles"]:
             try:
-                cfg = sr.build_run_config(k, m, pn, sr.router_settings(reg)["allowed_hosts"])
+                cfg = sr.build_run_config(k, m, pn, sr.router_settings(reg)["allowed_hosts"], reg=reg)
             except sr.RegistryError as ex:
                 chk(False, f"{k}/{pn}: {ex}")
                 continue
@@ -1733,6 +1914,44 @@ def _tui_act_profile(stdscr):
                 _ns(model=k, profile=p, no_wait=False) if load else _ns(model=k, profile=p))
 
 
+def _tui_act_parallel(stdscr):
+    import curses
+    reg = _reg()
+    st = _status() or {"models": {}, "router": {}}
+    dflt = sr.router_settings(reg)["parallel"]
+    keys, items = [None], [(f"{'Default for every model':<25} {dflt} at once", curses.A_BOLD)]
+    for k, m in reg["models"].items():
+        sm = st["models"].get(k) or {}
+        prof = sm.get("profile") or m["default_profile"]
+        src = sr.parallel_source(reg, k, prof)
+        items.append((f"{m.get('name', k)[:25]:<25} {_parallel_cell(reg, k, sm):<38} "
+                      f"{'(default)' if src == 'default' else '(' + src + ')'}", 0))
+        keys.append(k)
+    i = tui.select(stdscr, "Requests at once: which model? (1 = one at a time, the rest queue)", items)
+    if i < 0:
+        return
+    k = keys[i]
+    cur = dflt if k is None else sr.parallel_for(reg, k, (st["models"].get(k) or {}).get("profile")
+                                                  or reg["models"][k]["default_profile"])
+    choices = [(f"{n} at once" + ("   (now)" if n == cur else "") + ("   one at a time" if n == 1 else ""), 0)
+               for n in range(1, sr.PARALLEL_MAX + 1)]
+    vals: list = list(range(1, sr.PARALLEL_MAX + 1))
+    if k is not None and reg["models"][k].get("parallel") is not None:
+        choices.append((f"follow the default ({dflt})", curses.A_DIM))
+        vals.append("default")
+    j = tui.select(stdscr, f"{'Every model' if k is None else k}: how many requests at once? "
+                           "(each slot takes VRAM from the expert cache)", choices, start=cur - 1)
+    if j < 0:
+        return
+    now = bool(k and st["router"].get("owner") == k
+               and tui.confirm(stdscr, f"{k} is loaded. Restart it now so the change applies? (reloads, ~30-50 s)",
+                               default=False))
+    if k is None:
+        tui.run_cmd(stdscr, cmd_parallel, _ns(model=None, n=None, profile=None, default=vals[j], now=False))
+    else:
+        tui.run_cmd(stdscr, cmd_parallel, _ns(model=k, n=str(vals[j]), profile=None, default=None, now=now))
+
+
 def _tui_act_pin(stdscr):
     if not _tui_router_needed(stdscr):
         return
@@ -1776,10 +1995,11 @@ def _tui_act_bench(stdscr):
     picks = tui.select(stdscr, "Space picks profiles, Enter runs (none = the running one)",
                        [(f"{n:<12} {sr.effective_profile(m, n)['desc'][:90]}", 0) for n in names], multi=True)
     pf = tui.confirm(stdscr, "Also time a ~8K-token prompt (prefill)?", default=False)
+    cc = tui.confirm(stdscr, "Also send 1 and 2 requests at once (parallel serving)?", default=False)
     tui.run_cmd(stdscr, cmd_benchmark, _ns(model=[k], profile=[names[i] for i in picks] or None, runs=BENCH_RUNS,
                                            warmup=BENCH_WARMUP, max_tokens=BENCH_MAX_TOKENS,
                                            prompt_tokens=[8000] if pf else [], long_max_tokens=128,
-                                           thinking=False))
+                                           thinking=False, concurrency=[1, 2] if cc else [], no_decode=False))
 
 
 def _tui_act_settings(stdscr):
@@ -1959,6 +2179,13 @@ def _tui_act_api_tester(stdscr):
     tui.shell_out(stdscr, ["bash", API_TESTER], pause_after=False)
 
 
+def _tui_is_active(k: str, m: dict, r: dict) -> bool:
+    """A model the header shows: on the GPUs or on its way there/off, busy, pinned or failing."""
+    return (r.get("owner") == k or r.get("swapping") == k
+            or m["state"] in ("loaded", "loading", "starting", "unloading", "waiting-gpu", "error")
+            or bool(m["inflight"] or m["waiting"] or m["pinned"] or m.get("error") or m.get("listen_error")))
+
+
 def _tui_header(refresh_ms: int) -> list:
     import curses
     dim = curses.color_pair(_C_DIM)
@@ -1980,7 +2207,10 @@ def _tui_header(refresh_ms: int) -> list:
                          f"{r['hold']['reason']}", curses.A_BOLD | curses.color_pair(_C_YELLOW)))
         line.append((f"     ⏱ {ts} · refresh {refresh_ms // 1000}s", dim))
         hdr.append(line)
-        for k, m in st["models"].items():
+        active = {k: m for k, m in st["models"].items() if _tui_is_active(k, m, r)}
+        if not active:
+            hdr.append([("  ○ ", dim), ("no model loaded", dim)])
+        for k, m in active.items():
             col = STATE_COLORS.get(m["state"], 0)
             sattr = curses.color_pair(col) | curses.A_BOLD if col else curses.A_BOLD
             dot = "●" if m["state"] == "loaded" else ("◌" if m["state"] in ("loading", "starting", "unloading",
@@ -1988,7 +2218,10 @@ def _tui_header(refresh_ms: int) -> list:
             row = [("  ", 0), (dot, sattr), (f" {m['name'][:25]:<25} ", 0),
                    (f":{m['port']:<6}", curses.color_pair(_C_CYAN)), (f"{m['state']:<11} ", sattr),
                    (f"{m['profile'][:12]:<12} ", dim)]
-            extra = []
+            extra = [(f"{_at_once(m)}  ", dim)]
+            busy = (m.get("live") or {}).get("slots_busy")
+            if m["state"] == "loaded" and busy:
+                extra.append((f"{busy} slot(s) busy ", curses.color_pair(_C_CYAN)))
             if m["pinned"]:
                 extra.append(("pinned ", curses.color_pair(_C_YELLOW)))
             if m["inflight"] or m["waiting"]:
@@ -2007,6 +2240,12 @@ def _tui_header(refresh_ms: int) -> list:
             if m.get("listen_error"):
                 extra.append((f"port busy", curses.color_pair(_C_RED)))
             hdr.append(row + extra)
+        rest = [m for k, m in st["models"].items() if k not in active]
+        if rest:
+            served = sum(1 for m in rest if m["state"] in ("idle", "down"))
+            off = sum(1 for m in rest if m["state"] == "off")
+            hdr.append([(f"  + {served} more served, unloaded" + (f", {off} stopped" if off else "")
+                         + "  (Load / switch model lists them)", dim)])
         tk = st["tokens"]
         tl = [("  tokens in/out  ", dim)]
         for lbl in ("24h", "7d", "30d"):
@@ -2045,6 +2284,7 @@ def _tui_main(stdscr):
         ("Load / switch model", _tui_act_load),
         ("Unload the GPUs", _tui_act_unload),
         ("Switch profile", _tui_act_profile),
+        ("Requests at once (parallel)", _tui_act_parallel),
         ("Keep loaded (pin / unpin)", _tui_act_pin),
         ("Hold the GPUs (lend them out)", _tui_act_hold),
         ("Start / stop serving a model", _tui_act_startstop),
@@ -2151,6 +2391,13 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.add_argument("--profile")
     s.add_argument("--json", action="store_true", help="print the run config")
     s.set_defaults(fn=cmd_settings)
+    s = sub.add_parser("parallel", help="requests each model runs at once: list | MODEL N [--profile P] | --default N")
+    s.add_argument("model", nargs="?")
+    s.add_argument("n", nargs="?", help="1..8, or `default` (follow router.parallel)")
+    s.add_argument("--profile", help="set it on this profile only")
+    s.add_argument("--default", type=int, metavar="N", help="router.parallel: every model without its own")
+    s.add_argument("--now", action="store_true", help="also restart a loaded model (it reloads, ~30-50 s)")
+    s.set_defaults(fn=cmd_parallel)
     s = sub.add_parser("reload", help="make the router re-read the registry")
     s.set_defaults(fn=cmd_reload)
 
@@ -2183,6 +2430,10 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
                         "sizes past a model's context are skipped)")
     s.add_argument("--long-max-tokens", type=int, default=128, help="tokens generated after each long prompt")
     s.add_argument("--thinking", action="store_true", help="leave thinking and sampling at the model's defaults")
+    s.add_argument("--concurrency", type=int, action="append", default=[], metavar="N",
+                   help="also send N requests at once: combined and per-stream tok/s, first-token wait "
+                        "(repeatable, e.g. --concurrency 1 --concurrency 2)")
+    s.add_argument("--no-decode", action="store_true", help="skip the one-request code/chat/agent runs")
     s.set_defaults(fn=cmd_benchmark)
     s = sub.add_parser("tokens", help="tokens served, per model and per window")
     s.add_argument("--poll", action="store_true", help="read the servers' counters first")

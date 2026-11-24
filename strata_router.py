@@ -448,6 +448,7 @@ class Backend:
         self.listener: ProxyServer | None = None
         self.listen_error = ""
         self.live: dict = {}
+        self.spawned_parallel: int | None = None
         self.last_metrics = 0.0
         self.requests = 0
         self.plock = threading.RLock()   # one start/stop of this frontend at a time
@@ -605,8 +606,9 @@ class Router:
                 kill_tree(pid, 20)
             else:
                 raise Busy(f"backend port {port} is held by pid {pid} ({cmd[:80]})", 60)
-        cfg = sr.build_run_config(b.key, m, b.profile, self.rs["allowed_hosts"], self.backend_key)
+        cfg = sr.build_run_config(b.key, m, b.profile, self.rs["allowed_hosts"], self.backend_key, reg=self.reg)
         self.note_context(b, cfg)                # a base config edited since: this start reports the new one
+        b.spawned_parallel = self.parallel_of(b)  # what this frontend runs with (a registry edit applies at its restart)
         path = sr.run_config_path(b.key)
         sr.write_json(path, cfg, 0o600)          # it holds the API key
         argv = sr.frontend_argv(self.reg, b.key, b.profile, path)
@@ -683,8 +685,11 @@ class Router:
         b.last_metrics = time.time()
         live = doc.get("live") or {}
         b.live = {k: live.get(k) for k in ("state", "phase", "queued", "generated", "prompt_tokens",
-                                           "prompt_read", "tok_s", "tok_s_mean", "prefill_tok_s_mean")
+                                           "prompt_read", "tok_s", "tok_s_mean", "prefill_tok_s_mean",
+                                           "parallel", "running", "waiting")
                   if live.get(k) is not None}
+        if isinstance(live.get("slots"), list):          # Strata batch slots: how many are reading or decoding
+            b.live["slots_busy"] = sum(1 for x in live["slots"] if isinstance(x, dict) and x.get("state") != "idle")
         reqs = doc.get("requests") or []
         if reqs:
             last = reqs[-1]
@@ -1000,6 +1005,14 @@ class Router:
         except Busy as e:
             log(f"{b.key}: background load: {e}")
 
+    def parallel_of(self, b: Backend) -> int:
+        """Requests at once b's engine is asked for under its current profile (the engine may run fewer:
+        live.parallel says what a Strata engine took)."""
+        try:
+            return sr.parallel_for(self.reg, b.key, b.profile)
+        except (sr.RegistryError, KeyError):
+            return 1
+
     def context_of(self, b: Backend) -> int | None:
         """The context window b's current profile runs with (its --max-context), cached per profile."""
         ck = (b.key, b.profile)
@@ -1147,6 +1160,8 @@ class Router:
                 "engine": m["engine"], "port": m["port"], "backend_port": m["backend_port"],
                 "enabled": b.enabled, "profile": b.profile, "default_profile": m["default_profile"],
                 "profile_desc": sr.effective_profile(m, b.profile)["desc"],
+                "parallel": self.parallel_of(b),
+                "parallel_running": b.spawned_parallel if self.proc_alive(b) else None,
                 "profiles": list(m["profiles"]), "pinned": b.pinned, "state": st, "note": b.note,
                 "error": b.error if (b.error and now < b.fail_until + 600) else "",
                 "inflight": b.inflight, "waiting": len(b.waiters), "requests": b.requests,
@@ -1448,7 +1463,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         f"<code>{html.escape(m['model_id'])}</code></td>"
                         f"<td>:{m['port']}</td><td>{m['state']}{' (pinned)' if m['pinned'] else ''}{err}{note}</td>"
                         f"<td>{html.escape(m['profile'])}</td>"
-                        f"<td>{m['inflight']} / {m['waiting']}</td></tr>")
+                        f"<td>{m['inflight']} / {m['waiting']} (at once {m['parallel']})</td></tr>")
         r = st["router"]
         hold = f"<p class='err'>GPUs on hold: {r['hold']['reason']}</p>" if r["hold"] else ""
         body = (f"<p>Owner: <b>{r['owner'] or 'none'}</b> · port {r['port']} picks the model by "

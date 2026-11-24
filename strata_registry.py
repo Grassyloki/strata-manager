@@ -16,6 +16,11 @@ Three kinds of things live in the registry (`models.json`):
             engine environment, extra frontend flags. A profile may `extends`
             another, so "full quality" is "prod with --experts 6".
 
+Requests at once ("parallel", 1..8): router.parallel (default 2) for every
+model, a model's own "parallel" over that, a profile's over both. The Strata
+servers take it as the run config's "parallel"; an engine with
+"parallel_arg" (Maya) gets that engine flag instead.
+
 At launch the router materialises the chosen profile into
 `run/<model>.json`: the base config with the edits applied, the engine log
 moved into the log folder, and the box's host names added to allowed_hosts
@@ -116,7 +121,11 @@ ROUTER_DEFAULTS = {
     "default_model": "",          # router port: the model for a request that names none
     "require_api_key": True,      # every API request needs a client key from api_keys.json (Bearer or x-api-key)
     "allowed_hosts": [],          # without a key: extra DNS names clients use (the DNS-rebinding check)
+    "parallel": 2,                # requests each model's engine runs at once (1 = one at a time); a model's or a
+                                  # profile's own "parallel" wins
 }
+
+PARALLEL_MAX = 8                  # the engines' own limit (Strata --batch, DeepSeek/Maya --parallel)
 
 API_KINDS = ("strata", "maya")
 
@@ -175,6 +184,7 @@ def validate(reg: dict) -> None:
     rs = router_settings(reg)
     if not isinstance(rs["allowed_hosts"], list):
         raise RegistryError('router.allowed_hosts must be a list of names, e.g. ["aibox.lan"]')
+    _check_parallel(rs["parallel"], "router.parallel")
     ports: dict[int, str] = {int(rs["port"]): "the router"}
     for key, e in engines.items():
         for need in ("python", "server", "engine_arg"):
@@ -199,8 +209,17 @@ def validate(reg: dict) -> None:
             raise RegistryError(f"model {key!r}: no profiles")
         if m.get("default_profile") not in profs:
             raise RegistryError(f"model {key!r}: default_profile {m.get('default_profile')!r} is not a profile")
+        if "parallel" in m:
+            _check_parallel(m["parallel"], f"model {key!r}: parallel")
         for pn in profs:
             profile_chain(m, pn)          # raises on a loop or a dangling extends
+            if "parallel" in profs[pn]:
+                _check_parallel(profs[pn]["parallel"], f"{key}/{pn}: parallel")
+
+
+def _check_parallel(v, what: str) -> None:
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= PARALLEL_MAX:
+        raise RegistryError(f"{what} must be a whole number 1..{PARALLEL_MAX} (requests at once), not {v!r}")
 
 
 # =============================================================================
@@ -300,7 +319,8 @@ def get_arg(args: list[str], flag: str):
 
 def effective_profile(m: dict, name: str) -> dict:
     """The profile with its chain folded in: config, set_args, env, server_args."""
-    out = {"config": "", "set_args": {}, "env": {}, "server_args": [], "desc": "", "idle_unload_s": None}
+    out = {"config": "", "set_args": {}, "env": {}, "server_args": [], "desc": "", "idle_unload_s": None,
+           "parallel": None}
     for p in profile_chain(m, name):
         if p.get("config"):
             out["config"] = p["config"]
@@ -311,7 +331,27 @@ def effective_profile(m: dict, name: str) -> dict:
             out["desc"] = p["desc"]
         if p.get("idle_unload_s") is not None:
             out["idle_unload_s"] = p["idle_unload_s"]
+        if p.get("parallel") is not None:
+            out["parallel"] = p["parallel"]
     return out
+
+
+def parallel_for(reg: dict, key: str, profile: str) -> int:
+    """How many requests the model's engine runs at once under this profile: the profile's, else the
+    model's, else router.parallel (default 2)."""
+    m = reg["models"][key]
+    for v in (effective_profile(m, profile)["parallel"], m.get("parallel"), router_settings(reg)["parallel"]):
+        if isinstance(v, int) and not isinstance(v, bool):
+            return max(1, min(PARALLEL_MAX, v))
+    return 1
+
+
+def parallel_source(reg: dict, key: str, profile: str) -> str:
+    """Where parallel_for's number comes from: 'profile', 'model' or 'default'."""
+    m = reg["models"][key]
+    if effective_profile(m, profile)["parallel"] is not None:
+        return "profile"
+    return "model" if m.get("parallel") is not None else "default"
 
 
 def host_names(extra=()) -> list[str]:
@@ -436,8 +476,10 @@ def backend_key(create: bool = True) -> str:
     return k
 
 
-def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: str = "") -> dict:
-    """The engine run config for a model under a profile (not written)."""
+def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: str = "",
+                     reg: dict | None = None) -> dict:
+    """The engine run config for a model under a profile (not written). With the registry, it also
+    carries the requests-at-once setting (parallel_for) the way the model's engine takes it."""
     eff = effective_profile(m, profile)
     base_path = resolve(eff["config"])
     try:
@@ -449,6 +491,8 @@ def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: s
     for flag, val in eff["set_args"].items():
         args = set_arg(args, flag, val)
     cfg["args"] = args
+    if reg is not None:
+        apply_parallel(cfg, reg["engines"][m["engine"]], parallel_for(reg, key, profile))
     env = dict(cfg.get("env") or {})
     for k, v in eff["env"].items():
         if v is None:
@@ -486,6 +530,19 @@ def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: s
     cfg["_strata_manager"] = {"model": key, "profile": profile, "base": base_path,
                               "written": time.strftime("%Y-%m-%d %H:%M:%S")}
     return cfg
+
+
+def apply_parallel(cfg: dict, engine: dict, n: int) -> None:
+    """Requests at once, the engine family's way: the Strata servers read the run config's "parallel" (and
+    pass the engine --batch / --parallel themselves); Maya's server takes the engine's own --parallel N."""
+    flag = engine.get("parallel_arg")
+    if flag:
+        cfg["args"] = set_arg(cfg.get("args") or [], flag, n if n > 1 else None)
+        cfg.pop("parallel", None)
+    elif n > 1:
+        cfg["parallel"] = n
+    else:
+        cfg.pop("parallel", None)
 
 
 def frontend_argv(reg: dict, key: str, profile: str, run_cfg_path: str) -> list[str]:
@@ -569,7 +626,7 @@ DEFAULT_CONFIG_SOURCES = {
 def default_registry() -> dict:
     return {
         "router": {"port": 10100, "host": "0.0.0.0", "default_model": "deepseek",
-                   "allowed_hosts": ["aibox.example.lan"]},
+                   "allowed_hosts": ["aibox.example.lan"], "parallel": 2},
         "engines": {
             "strata-dsv41": {
                 "desc": "strata-dsv41 0.1.59.1 (tag v0.2.13.1, sm_70 build) behind its own serve.server",
@@ -595,6 +652,7 @@ def default_registry() -> dict:
                 "cwd": MAYA_ROOT,
                 "engine_arg": "maya",
                 "api": "maya",
+                "parallel_arg": "--parallel",   # Maya's server passes the engine's own flag through
             },
         },
         "models": {
@@ -660,6 +718,9 @@ def default_registry() -> dict:
                         "desc": "UD-Q4_K_XL + DFlash2 (spec 6, conf 0.45), GPU1 as NVLink peer expert tier, "
                                 "kv int8, 64K ctx (~95-145 tok/s, ~1.6-1.9K prefill)",
                         "config": "configs/flashnext/ud-q4_k_xl.json",
+                        # 2 requests at once: the batch slots are carved after the expert cache is sized, which
+                        # left 339 MiB free with the engine's 700 MiB reserve (<512 MiB: driver paging risk).
+                        "set_args": {"--vram-reserve-mib": "1536"},
                     },
                 },
             },
@@ -678,10 +739,11 @@ def default_registry() -> dict:
                     "best": {
                         "desc": f"Flash-Next best with a {k}K context (the KV cache takes VRAM from the expert cache)",
                         "config": "configs/flashnext/ud-q4_k_xl.json",
-                        # 256K leaves <512 MiB free (the driver may then page VRAM out): keep 768 MiB back,
-                        # as the engine advises; it costs ~1% of the expert cache.
+                        # The batch slots of 2 requests at once are carved after the expert cache is sized,
+                        # so keep VRAM back (<512 MiB free risks driver paging): with the engine's 700 MiB
+                        # 128K had 423 MiB free; 256K, at 768, had 37 MiB (~3 GB of slot state at 256K).
                         "set_args": {"--max-context": str(k * 1024),
-                                     **({"--vram-reserve-mib": "768"} if k == 256 else {})},
+                                     "--vram-reserve-mib": "2048" if k == 256 else "1536"},
                     },
                 },
             } for k, port, bport in ((128, 10132, 10154), (256, 10133, 10155))},

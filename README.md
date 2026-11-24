@@ -52,9 +52,10 @@ slots to 7892 (128K) and 7265 (256K), and its hit rate stays ~97%.
 | load | 30 s | 31 s | 26-31 s |
 
 Single decode runs vary by +-15% (speculative decoding), so the differences
-in the table are noise. The 256K model keeps `--vram-reserve-mib 768`:
-without it only ~485 MiB stays free, and below 512 MiB the driver may page
-VRAM out (decode would collapse).
+in the table are noise. (These were measured one request at a time with the
+256K model at `--vram-reserve-mib 768`; since 2 at once the Flash-Next
+profiles keep 1536/2048 MiB back, see "Requests at once".) Below 512 MiB free
+the driver may page VRAM out and decode would collapse.
 
 All public ports listen on 0.0.0.0 and need the **API key**
 (`strata_manager.py apikey` shows it), sent as `Authorization: Bearer <key>`
@@ -128,10 +129,65 @@ it, and revoking one doesn't break the others.
 Swapping costs ~50 s of load each time, so two clients alternating between
 models will mostly wait. Pin the model they share, or group them by time.
 
+## Requests at once (parallel)
+
+The router never queues requests for the loaded model; the engine behind it
+decides how many it runs at once. Every model runs **2 at once** by default
+(`router.parallel` in the registry); a model's own `"parallel"` wins over
+that, and a profile's over both (1..8; 1 = one at a time, the rest wait their
+turn).
+
+| Engine | How it is passed | What 2 at once does |
+|---|---|---|
+| Strata (DeepSeek, Flash-Next) | `"parallel": N` in the run config; the frontend gives the engine `--parallel N` (DeepSeek) or `--batch N` | decodes both conversations in one pass; a request alone stays on the fast solo path (with its drafts), a second one moves both into batch slots |
+| Maya (GLM) | the engine's own `--parallel N` (`"parallel_arg"` in the engine entry) | GLM-5.3 (glm-dsa) holds both conversations but they take turns: no throughput gain, but a short request no longer waits behind a long one |
+
+Each slot keeps its own context state, which comes out of the expert cache's
+VRAM (Flash-Next: ~0.75 GB at 64K, ~3 GB at 256K; DeepSeek ~0.17 GB at 128K).
+A Strata engine runs fewer slots when they do not fit and says so; `status`
+and the TUI then show "engine took N".
+
+Measured 2026-11-24 (`benchmark ... --no-decode --concurrency 1 --concurrency 2`,
+300-token answers, median of 2; combined tok/s / each stream / first token):
+
+| Model | 1 at once, 2 clients | 2 at once, 1 client | 2 at once, 2 clients |
+|---|---|---|---|
+| DeepSeek | 30 / 32 / 6.3 s (max 12 s) | 33 / 36 / 0.8 s | 32 / 20 / 1.4 s |
+| GLM Maya-M | 32 / 37 / 5.7 s (max 10 s) | 33 / 38 / 1.2 s | 37 / 21 / 1.8 s |
+| Flash-Next 256K | 96 / 107 / 2.1 s (max 4 s) | 100 / 114 / 0.4 s | 96 / 55 / 0.6 s |
+| Flash-Next 128K / 64K | | 106 / 121, 107 / 120 | 97 / 56, 99 / 57 |
+
+So on these V100s 2 at once is about **fairness, not throughput**: the
+combined rate stays where one stream was (the experts are mostly read from
+the peer GPU or RAM, and two conversations route to different ones), but the
+second client starts in ~1-2 s instead of waiting for the first answer, and a
+request alone runs as fast as before. The slots cost expert cache (Flash-Next
+256K: 7265 -> 4266 slots; hit rate stayed 94-97%).
+
+Flash-Next's batch slots are carved *after* its expert cache is sized, so with
+the engine's default reserve the cards ended with 37-423 MiB free (under 512
+MiB the driver may page VRAM out). The Flash-Next profiles therefore keep
+`--vram-reserve-mib` 1536 (64K/128K) and 2048 (256K) back: ~1 GB stays free
+with both slots in use.
+
+```
+python strata_manager.py parallel                     # each model: at once, where it comes from, how it is passed
+python strata_manager.py parallel glm 1               # GLM one at a time again
+python strata_manager.py parallel deepseek 4 --now    # 4, and restart the loaded model right away
+python strata_manager.py parallel flashnext-256k 1 --profile best
+python strata_manager.py parallel deepseek default    # follow router.parallel again
+python strata_manager.py parallel --default 2
+python strata_manager.py benchmark deepseek --no-decode --concurrency 1 --concurrency 2
+```
+
+A change restarts the frontends of models that are not loaded (cheap); a
+loaded model keeps its setting until it restarts (`--now`, or `restart`).
+The TUI has it as **Requests at once (parallel)**.
+
 ## Usage
 
 ```
-python strata_manager.py                     # TUI: live models, GPUs, CPU/RAM, tokens; every action
+python strata_manager.py                     # TUI: the active model(s), GPUs, CPU/RAM, tokens; every action
 python strata_manager.py status [-v]
 python strata_manager.py load glm            # swap GLM onto the GPUs now
 python strata_manager.py unload              # free the GPUs
@@ -149,6 +205,7 @@ python strata_manager.py tokens [--poll]
 python strata_manager.py logs router|deepseek [--engine] [-f]
 python strata_manager.py groups save 2 --name "..." ; groups restore 2 ; autostart set 2
 python strata_manager.py apikey [new|show|rename|revoke NAME]  # the clients' API keys
+python strata_manager.py parallel [MODEL N|default] [--default N] [--now]   # requests at once
 python strata_manager.py doctor
 python strata_manager.py router install|restart|status|logs
 ```
@@ -167,7 +224,7 @@ another profile:
 
 `set_args` values: a string sets the flag's value, `true` makes it a bare
 switch, `null` removes it. `env` values: `null` removes the variable. A
-profile may also add `server_args` (frontend flags) and `idle_unload_s`.
+profile may also add `server_args` (frontend flags), `idle_unload_s` and `parallel`.
 
 When the router starts a model, it writes the result to `run/<model>.json`:
 the engine log goes to `logs/servers/<model>-engine.log`, the listen settings
