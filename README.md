@@ -31,15 +31,35 @@ Forked from the Unsloth Service Manager; the earlier qwen35moe GGUF path
 | **10130** | Qwen3.8-Flash-Next (`qwen3.8-flash-next`, also `flashnext`, `qwen3.8`) |
 | 10151-10153 | the three frontends, 127.0.0.1 only (the router's backends) |
 
-All public ports listen on 0.0.0.0 without an API key, as :10105 did before.
-A per-model port takes any `"model"` name (Claude Code, Open WebUI, ...);
+All public ports listen on 0.0.0.0 and need the **API key**
+(`strata_manager.py apikey` shows it), sent as `Authorization: Bearer <key>`
+(OpenAI SDKs) or `x-api-key: <key>` (Anthropic SDKs, Claude Code's
+`ANTHROPIC_API_KEY`). With the key, any host name works (`aibox`,
+`aibox.example.lan`, the IP, a tunnel). A per-model port takes any `"model"`
+name (Claude Code, Open WebUI, ...);
 everything the frontend serves passes through: OpenAI `/v1/chat/completions`,
 `/v1/responses`, Anthropic `/v1/messages`, the web chat at `/`, `/metrics`.
-The `Host` header passes through unchanged, and the box's names are written
-into each run config's `allowed_hosts`, so the frontends' DNS-rebinding
-check still accepts `aibox:10105`.
 
 `http://aibox:10100/` is a status page; `/router/status` is the same as JSON.
+
+### The API key
+
+- The keys are in `/mnt/stor1/strata/manager/api.key` (one per line, 0600,
+  owner strata). `apikey --rotate` replaces them, `apikey --add` adds one
+  (for a second client you may want to revoke later). Both restart the router,
+  which unloads the loaded model; `--no-restart` waits for the next restart.
+- The router checks the key before anything else, so a request without it
+  can't start a swap. It also writes the key into every run config, so the
+  frontends check it too and skip their Host-name (DNS-rebinding) check.
+- Without a key: `/health`, the router's status page, and the web chat's
+  pages and files (the web chat asks for the key once and sends it). On the
+  box itself `/router/status` also works without one (the manager reads it).
+  Everything else (`/v1/*`, `/api/*`, `/metrics`, every POST) answers `401`.
+- With the key, Maya's model download and delete endpoints work over the
+  network too, as Maya allows them with a key.
+- `"require_api_key": false` in the registry's `router` block turns the key
+  off (then the frontends' Host check is back; add extra names to
+  `router.allowed_hosts`).
 
 ## How the GPUs are shared
 
@@ -86,6 +106,7 @@ python strata_manager.py settings deepseek --profile full   # full command, engi
 python strata_manager.py tokens [--poll]
 python strata_manager.py logs router|deepseek [--engine] [-f]
 python strata_manager.py groups save 2 --name "..." ; groups restore 2 ; autostart set 2
+python strata_manager.py apikey [--rotate|--add]             # the clients' API key
 python strata_manager.py doctor
 python strata_manager.py router install|restart|status|logs
 ```
@@ -144,6 +165,7 @@ three models with default profiles, unloaded, as the boot slot.
   state.json      the router's state (served, profile, pin, hold)
   tokens.json     token history      bench/        benchmark results
   control.token   the control API's token (0600)
+  api.key         the clients' API key(s) (0600)
 /mnt/stor1/strata/logs/servers/   router.log, <model>.log (frontend), <model>-engine.log
 /usr/local/lib/strata-manager/    the installed router (`router install` copies it: the
                                   strata account cannot read /root)
@@ -152,8 +174,6 @@ three models with default profiles, unloaded, as the boot slot.
 
 The control API (`POST /router/{load,unload,enable,disable,restart,pin,hold,reload,poll}`)
 answers loopback clients that send `X-Strata-Control: <control.token>`.
-Maya's model download/delete endpoints answer loopback clients only, because
-through the proxy every client would otherwise look local.
 
 After editing `strata_router.py` or `strata_registry.py`, run
 `router install` (doctor and the TUI flag a stale copy). It restarts the

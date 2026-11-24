@@ -58,8 +58,14 @@ NONLOAD_POST = {"/settings", "/config", "/v1/strata/cancel", "/api/show", "/api/
 UNLOAD_POST = {"/unload", "/v1/unload", "/models/unload"}
 LOAD_POST = {"/load", "/v1/load", "/models/load"}
 # Maya downloads or deletes models on these and trusts loopback callers without a key. Through the
-# proxy every caller is loopback, so the router keeps them to callers that really are.
+# proxy every caller is loopback, so without a key the router keeps them to callers that really are.
 LOOPBACK_ONLY_POST = {"/api/pull", "/api/pull/cancel", "/api/delete"}
+# With a key, GET/HEAD of anything else (the frontends' web chat pages and files) needs none: the
+# frontends check the same key on their own API, as the web chat sends it.
+API_PREFIXES = ("/v1", "/api", "/models", "/metrics", "/router", "/tool-media")
+PUBLIC_PATHS = {"/health", "/v1/health"}
+# The router's own calls to the frontends carry the key once the frontends have one.
+BACKEND_HEADERS: dict[str, str] = {}
 
 _log_lock = threading.Lock()
 
@@ -222,7 +228,7 @@ def bhttp(port: int, method: str, path: str, body: dict | None = None, timeout: 
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         data = json.dumps(body if body is not None else {}).encode() if method == "POST" else None
-        headers = {"Content-Type": "application/json", "Host": f"127.0.0.1:{port}"}
+        headers = {"Content-Type": "application/json", "Host": f"127.0.0.1:{port}", **BACKEND_HEADERS}
         conn.request(method, path, body=data, headers=headers)
         r = conn.getresponse()
         raw = r.read()
@@ -383,6 +389,11 @@ class Router:
         self.stop_evt = threading.Event()
         self.tokens = TokenBook()
         self.token = self._control_token()
+        # Read once: the frontends get the keys when they start, so a change needs a router restart.
+        self.api_keys = sr.ensure_api_keys() if self.rs.get("require_api_key", True) else []
+        BACKEND_HEADERS.clear()
+        if self.api_keys:
+            BACKEND_HEADERS["Authorization"] = f"Bearer {self.api_keys[0]}"
         self.main_server: ProxyServer | None = None
         self.uid = os.geteuid()
         self._restore(boot)
@@ -513,9 +524,9 @@ class Router:
                 kill_tree(pid, 20)
             else:
                 raise Busy(f"backend port {port} is held by pid {pid} ({cmd[:80]})", 60)
-        cfg = sr.build_run_config(b.key, m, b.profile)
+        cfg = sr.build_run_config(b.key, m, b.profile, self.rs["allowed_hosts"], self.api_keys)
         path = sr.run_config_path(b.key)
-        sr.write_json(path, cfg)
+        sr.write_json(path, cfg, 0o600)          # it holds the API key
         argv = sr.frontend_argv(self.reg, b.key, b.profile, path)
         env = sr.frontend_env(self.reg, b.key)
         logp = sr.frontend_log_path(b.key)
@@ -1043,6 +1054,7 @@ class Router:
                        "owner": self.owner.key if self.owner else None,
                        "owner_since_s": int(time.monotonic() - self.owner_since) if self.owner else None,
                        "swapping": self.swapping,
+                       "api_key": bool(self.api_keys),
                        "hold": ({"until": int(self.hold_until), "reason": self.hold_reason}
                                 if self.held() else None),
                        "settings": self.rs},
@@ -1156,6 +1168,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def _key_ok(self) -> bool:
+        keys = self.server.router.api_keys
+        if not keys:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        given = auth[7:].strip() if auth.lower().startswith("bearer ") else (self.headers.get("x-api-key") or "").strip()
+        return bool(given) and any(secrets.compare_digest(given.encode(), k.encode()) for k in keys)
+
+    def _needs_key(self, path: str) -> bool:
+        if self.command == "OPTIONS" or path in PUBLIC_PATHS and self.command in ("GET", "HEAD"):
+            return False
+        if path.startswith("/router/") and (path != "/router/status" or self._loopback()):
+            return False                  # the control API checks its own token; status for the manager
+        if self.command in ("GET", "HEAD") and not path.startswith(API_PREFIXES):
+            return False                  # web chat pages and files
+        return True
+
     def _send_busy(self, e: Busy) -> None:
         # One body both client families read: OpenAI's error.message and Anthropic's type/error.type.
         err_type = "invalid_request_error" if e.status == 400 else "overloaded_error"
@@ -1203,6 +1232,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         router = self.server.router
         path = urlsplit(self.path).path.rstrip("/") or "/"
         b = self.server.backend
+        if self._needs_key(path) and not self._key_ok():
+            return self._send_json(401, {"type": "error", "error": {
+                "type": "authentication_error", "code": "invalid_api_key",
+                "message": "missing or wrong API key: send 'Authorization: Bearer <key>' or 'x-api-key: <key>'"}},
+                {"WWW-Authenticate": 'Bearer realm="strata"'})
         try:
             if b is None:
                 if path.startswith("/router"):
@@ -1392,7 +1426,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         router = self.server.router
         if not b.enabled:
             raise Busy(f"{b.key} is stopped", 0)
-        if self.command == "POST" and path in LOOPBACK_ONLY_POST and not self._loopback():
+        if self.command == "POST" and path in LOOPBACK_ONLY_POST and not router.api_keys and not self._loopback():
             return self._send_json(403, {"error": {"message": f"{path} only from this machine"}})
         if self.command == "POST" and (path in UNLOAD_POST or path in LOAD_POST) and self._foreign_origin():
             return self._send_json(403, {"error": {"message": "load/unload only from this server's own page"}})

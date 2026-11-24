@@ -35,6 +35,7 @@ import pwd
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -166,6 +167,19 @@ def _token() -> str:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def _key_required(reg: dict | None = None) -> bool:
+    try:
+        return bool(sr.router_settings(reg or _reg())["require_api_key"])
+    except (sr.RegistryError, SystemExit):
+        return True
+
+
+def _api_headers() -> dict:
+    """The client API key for the public ports (root reads api.key)."""
+    keys = sr.read_api_keys()
+    return {"Authorization": f"Bearer {keys[0]}"} if keys else {}
 
 
 def _ctl(op: str, timeout: float = 3700, **body) -> dict:
@@ -544,6 +558,10 @@ def cmd_init(args):
         print(f"  wrote   {sr.GROUPS_FILE} (slot 1 = all three, started at boot)")
     for d in (sr.RUN_DIR, sr.BENCH_DIR, sr.LOG_DIR):
         os.makedirs(d, exist_ok=True)
+    if sr.router_settings(reg)["require_api_key"]:
+        new = not sr.read_api_keys()
+        sr.ensure_api_keys()
+        print(f"  {'wrote ' if new else 'kept  '}  {sr.API_KEY_FILE} (the clients' API key: `strata_manager.py apikey`)")
     _chown_run_user(sr.MGR_DIR)
     _chown_run_user(sr.LOG_DIR)
     _seed_api_tester(reg, force=True)
@@ -703,6 +721,8 @@ def cmd_status(args):
           + (f"   swapping -> {r['swapping']}" if r["swapping"] else ""))
     if r["hold"]:
         print(f"  HOLD: {r['hold']['reason']} until {time.strftime('%H:%M', time.localtime(r['hold']['until']))}")
+    print("  API key: " + ("required (`strata_manager.py apikey` shows it)" if r.get("api_key")
+                           else "none: anyone who reaches the ports can use them"))
     print()
     for k, m in st["models"].items():
         print(f"  {'●' if m['state'] == 'loaded' else '○'} {m['name']:<22} :{m['port']:<6} "
@@ -953,7 +973,8 @@ def cmd_settings(args):
         _die(f"{key} has no profile {prof!r}")
     e = reg["engines"][m["engine"]]
     try:
-        cfg = sr.build_run_config(key, m, prof)
+        cfg = sr.build_run_config(key, m, prof, sr.router_settings(reg)["allowed_hosts"],
+                                  ["<api.key>"] if _key_required(reg) else ())
     except sr.RegistryError as ex:
         _die(str(ex))
     argv = sr.frontend_argv(reg, key, prof, sr.run_config_path(key))
@@ -1094,7 +1115,7 @@ def _stream_chat(port: int, model: str, prompt: str, max_tokens: int, timeout: f
                        "max_tokens": max_tokens, "stream": True,
                        "stream_options": {"include_usage": True}, **(extra or {})}).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", **_api_headers()})
     start = time.monotonic()
     times, text, think, usage = [], [], [], {}
     try:
@@ -1307,7 +1328,7 @@ def cmd_doctor(args):
     for k, m in reg["models"].items():
         for pn in m["profiles"]:
             try:
-                cfg = sr.build_run_config(k, m, pn)
+                cfg = sr.build_run_config(k, m, pn, sr.router_settings(reg)["allowed_hosts"])
             except sr.RegistryError as ex:
                 chk(False, f"{k}/{pn}: {ex}")
                 continue
@@ -1340,6 +1361,28 @@ def cmd_doctor(args):
         chk(mode == 0o600, f"control token {sr.CONTROL_TOKEN_FILE} mode {mode:o} owner {tok_owner}")
     except OSError:
         chk(st is None, "control token present (the router writes it at start)")
+    if _key_required(reg):
+        try:
+            kst = os.stat(sr.API_KEY_FILE)
+            kown = pwd.getpwuid(kst.st_uid).pw_name
+            chk(kst.st_mode & 0o777 == 0o600 and kown == sr.RUN_USER and bool(sr.read_api_keys()),
+                f"API key file {sr.API_KEY_FILE} mode {kst.st_mode & 0o777:o} owner {kown}")
+        except OSError:
+            chk(False, f"API key file {sr.API_KEY_FILE} present", "`strata_manager.py apikey --rotate` writes one")
+        if st:
+            chk(bool(st["router"].get("api_key")), "router requires the API key",
+                "it started without one: strata_manager.py router restart")
+            for port in [_router_port(reg)] + [m["port"] for m in st["models"].values() if m["listening"]]:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=b"{}",
+                                             headers={"Content-Type": "application/json"})
+                try:
+                    urllib.request.urlopen(req, timeout=5).close()
+                    code = 200
+                except urllib.error.HTTPError as ex:
+                    code = ex.code
+                except OSError:
+                    code = 0
+                chk(code == 401, f":{port} refuses a request without the key", f"got HTTP {code}")
     gs = _query_gpus()
     chk(bool(gs), f"nvidia-smi sees {len(gs)} GPU(s)")
     if gs and st and not st["router"]["owner"]:
@@ -1366,14 +1409,63 @@ def _seed_api_tester(reg: dict, force: bool = False) -> None:
         return
     doc = sr.read_json(API_TESTER_CFG, {}) or {}
     rs = sr.router_settings(reg)
+    keys = sr.read_api_keys() if rs["require_api_key"] else []
+    auth = keys[0] if keys else ""
     eps = [{"name": f"Strata router :{rs['port']} (model by name)", "url": f"http://localhost:{rs['port']}/v1",
-            "auth": ""}]
+            "auth": auth}]
     for k, m in reg["models"].items():
-        eps.append({"name": f"{m.get('name', k)} :{m['port']}", "url": f"http://localhost:{m['port']}/v1", "auth": ""})
+        eps.append({"name": f"{m.get('name', k)} :{m['port']}", "url": f"http://localhost:{m['port']}/v1",
+                    "auth": auth})
     keep = [e for e in doc.get("endpoints", []) if not str(e.get("name", "")).startswith(("Strata", "DeepSeek",
                                                                                           "GLM", "Qwen3.8"))]
     doc = {"test_prompt": doc.get("test_prompt") or "what is a buffer overflow", "endpoints": eps + keep}
     sr.write_json(API_TESTER_CFG, doc, mode=0o600)
+
+
+def cmd_apikey(args):
+    """Show the clients' API key, or rotate / add one (the router restarts to pick it up)."""
+    reg = _reg()
+    if not _key_required(reg):
+        print("  The router runs without a key (router.require_api_key is false in the registry).")
+        return
+    keys = sr.read_api_keys()
+    if not (args.rotate or args.add):
+        if not keys:
+            _die(f"no key yet in {sr.API_KEY_FILE}: `apikey --rotate` writes one")
+        ip = _lan_ip()
+        print(f"  API key ({sr.API_KEY_FILE}):\n")
+        for k in keys:
+            print(f"    {k}")
+        print(f"""
+  Clients send it as  Authorization: Bearer <key>   (OpenAI SDKs: api_key=...)
+                  or  x-api-key: <key>               (Anthropic SDKs, Claude Code: ANTHROPIC_API_KEY)
+  Any host name works with the key: http://{ip or 'aibox'}:{_router_port(reg)}/v1 picks the model by name;
+  :{', :'.join(str(m['port']) for m in reg['models'].values())} serve one model each.
+  The web chat on a model's port asks for the key once.""")
+        return
+    new = sr.new_api_key()
+    keys = [new] if args.rotate else keys + [new]
+    sr.write_api_keys(keys)
+    _chown_run_user(sr.API_KEY_FILE)
+    print(f"  {'Replaced every key with' if args.rotate else 'Added'}: {new}")
+    _seed_api_tester(reg, force=True)
+    if args.no_restart:
+        print("  Takes effect at the next `strata_manager.py router restart` (that unloads the loaded model).")
+        return
+    print("  Restarting the router (the loaded model, if any, is unloaded) ...")
+    r = _systemctl("restart", UNIT_NAME)
+    if r.returncode:
+        _die(f"systemctl restart {UNIT_NAME}: {r.stderr.strip()}")
+    print("  done.")
+
+
+def _lan_ip() -> str:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))           # no packet is sent; picks the outgoing interface
+            return s.getsockname()[0]
+    except OSError:
+        return ""
 
 
 def cmd_api_tester(args):
@@ -1865,6 +1957,12 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.set_defaults(fn=cmd_init)
     s = sub.add_parser("doctor", help="check the install end to end")
     s.set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("apikey", help="show the clients' API key; --rotate replaces it, --add adds another")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--rotate", action="store_true", help="a new key; the old ones stop working")
+    g.add_argument("--add", action="store_true", help="another key; the old ones keep working")
+    s.add_argument("--no-restart", action="store_true", help="don't restart the router now")
+    s.set_defaults(fn=cmd_apikey)
     s = sub.add_parser("api-tester", help="the whiptail API tester, seeded with the router's ports")
     s.set_defaults(fn=cmd_api_tester)
 

@@ -31,6 +31,7 @@ import copy
 import json
 import os
 import re
+import secrets
 import socket
 import time
 
@@ -80,6 +81,7 @@ TOKENS_FILE = os.path.join(MGR_DIR, "tokens.json")
 GROUPS_FILE = os.path.join(MGR_DIR, "groups.json")
 BENCH_DIR = os.path.join(MGR_DIR, "bench")
 CONTROL_TOKEN_FILE = os.path.join(MGR_DIR, "control.token")
+API_KEY_FILE = os.path.join(MGR_DIR, "api.key")     # the clients' API key(s), one per line (0600)
 LOG_DIR = _env("STRATA_MGR_LOG_DIR", os.path.join(STRATA_ROOT, "logs", "servers"))
 RUN_HOME = _env("STRATA_MGR_RUN_HOME", os.path.join(STRATA_ROOT, "home"))
 ROUTER_LOG = os.path.join(LOG_DIR, "router.log")
@@ -108,6 +110,8 @@ ROUTER_DEFAULTS = {
     "unload_wait_s": 600,         # how long an unload waits for a running turn before killing
     "fail_backoff_s": 30,         # after a failed load, refuse that model this long
     "default_model": "",          # router port: the model for a request that names none
+    "require_api_key": True,      # every API request needs a key from api.key (Bearer or x-api-key)
+    "allowed_hosts": [],          # without a key: extra DNS names clients use (the DNS-rebinding check)
 }
 
 API_KINDS = ("strata", "maya")
@@ -165,6 +169,8 @@ def validate(reg: dict) -> None:
         raise RegistryError("the registry is not a JSON object")
     engines, models = reg.get("engines") or {}, reg.get("models") or {}
     rs = router_settings(reg)
+    if not isinstance(rs["allowed_hosts"], list):
+        raise RegistryError('router.allowed_hosts must be a list of names, e.g. ["aibox.lan"]')
     ports: dict[int, str] = {int(rs["port"]): "the router"}
     for key, e in engines.items():
         for need in ("python", "server", "engine_arg"):
@@ -304,9 +310,13 @@ def effective_profile(m: dict, name: str) -> dict:
     return out
 
 
-def host_names() -> list[str]:
-    """The names clients reach this box by (IPs always pass the frontends' check)."""
+def host_names(extra=()) -> list[str]:
+    """The names clients reach this box by (IPs always pass the frontends' check).
+
+    The hostname and localhost, the registry's router.allowed_hosts (`extra`),
+    and STRATA_MGR_ALLOWED_HOSTS."""
     names = {"localhost"}
+    names.update(str(x).strip().lower() for x in extra if str(x).strip())
     for n in (socket.gethostname(), socket.getfqdn()):
         if n:
             names.add(n)
@@ -329,7 +339,39 @@ def run_config_path(key: str) -> str:
     return os.path.join(RUN_DIR, f"{key}.json")
 
 
-def build_run_config(key: str, m: dict, profile: str) -> dict:
+def read_api_keys() -> list[str]:
+    """The keys in api.key: one per line, blank lines and # comments skipped."""
+    try:
+        with open(API_KEY_FILE) as f:
+            return [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+    except OSError:
+        return []
+
+
+def new_api_key() -> str:
+    return "sk-strata-" + secrets.token_urlsafe(24)
+
+
+def write_api_keys(keys: list[str]) -> None:
+    os.makedirs(MGR_DIR, exist_ok=True)
+    tmp = f"{API_KEY_FILE}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("# Strata router API keys, one per line. Clients send one as\n"
+                "# 'Authorization: Bearer <key>' or 'x-api-key: <key>'. Restart the router after editing.\n")
+        f.writelines(k + "\n" for k in keys)
+    os.replace(tmp, API_KEY_FILE)
+
+
+def ensure_api_keys() -> list[str]:
+    keys = read_api_keys()
+    if not keys:
+        keys = [new_api_key()]
+        write_api_keys(keys)
+    return keys
+
+
+def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_keys=()) -> dict:
     """The engine run config for a model under a profile (not written)."""
     eff = effective_profile(m, profile)
     base_path = resolve(eff["config"])
@@ -359,10 +401,15 @@ def build_run_config(key: str, m: dict, profile: str) -> dict:
     if m.get("gpus"):
         cfg["gpu"] = list(m["gpus"])
     hosts = list(cfg.get("allowed_hosts") or [])
-    for n in host_names():
+    for n in host_names(extra_hosts):
         if n not in hosts:
             hosts.append(n)
     cfg["allowed_hosts"] = hosts
+    if api_keys:
+        # The frontend checks the same key (its web chat asks for it), which also turns its Host check off.
+        cfg["api_key"] = list(api_keys)
+    else:
+        cfg.pop("api_key", None)
     cfg["_strata_manager"] = {"model": key, "profile": profile, "base": base_path,
                               "written": time.strftime("%Y-%m-%d %H:%M:%S")}
     return cfg
@@ -448,7 +495,8 @@ DEFAULT_CONFIG_SOURCES = {
 
 def default_registry() -> dict:
     return {
-        "router": {"port": 10100, "host": "0.0.0.0", "default_model": "deepseek"},
+        "router": {"port": 10100, "host": "0.0.0.0", "default_model": "deepseek",
+                   "allowed_hosts": ["aibox.example.lan"]},
         "engines": {
             "strata-dsv41": {
                 "desc": "strata-dsv41 0.1.59.1 (tag v0.2.13.1, sm_70 build) behind its own serve.server",

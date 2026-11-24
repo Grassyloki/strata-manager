@@ -76,6 +76,8 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(cfg["log"], sr.engine_log_path("k"))
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertIn("localhost", cfg["allowed_hosts"])
+        self.assertNotIn("api_key", cfg)
+        self.assertEqual(sr.build_run_config("k", m, "c", api_keys=["sk-1"])["api_key"], ["sk-1"])
         self.assertEqual(sr.effective_profile(m, "b")["desc"], "base")
         m["profiles"]["a"]["extends"] = "c"
         with self.assertRaises(sr.RegistryError):
@@ -126,6 +128,7 @@ class RouterTests(unittest.TestCase):
                 time.sleep(0.2)
         with open(sr.CONTROL_TOKEN_FILE) as f:
             cls.token = f.read().strip()
+        cls.key = sr.read_api_keys()[0]
 
     @classmethod
     def tearDownClass(cls):
@@ -137,9 +140,10 @@ class RouterTests(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{cls.ports['router']}/router/status", timeout=5) as r:
             return json.loads(r.read())
 
-    def post(self, port, path, body, headers=None, timeout=30):
+    def post(self, port, path, body, headers=None, timeout=30, key=True):
+        auth = {"Authorization": f"Bearer {self.key}"} if key else {}
         req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json", **(headers or {})})
+                                     headers={"Content-Type": "application/json", **auth, **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, json.loads(r.read())
@@ -147,7 +151,7 @@ class RouterTests(unittest.TestCase):
             return e.code, json.loads(e.read() or b"{}")
 
     def ctl(self, op, **kw):
-        return self.post(self.ports["router"], f"/router/{op}", kw, {"X-Strata-Control": self.token})
+        return self.post(self.ports["router"], f"/router/{op}", kw, {"X-Strata-Control": self.token}, key=False)
 
     def chat(self, port, model="x", content="hi"):
         return self.post(port, "/v1/chat/completions",
@@ -193,7 +197,7 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.chat(self.ports["a"])[0], 200)
 
     def test_4_control_needs_token(self):
-        s, _ = self.post(self.ports["router"], "/router/unload", {})
+        s, _ = self.post(self.ports["router"], "/router/unload", {}, key=False)
         self.assertEqual(s, 403)
 
     def test_5_idle_unload(self):
@@ -224,12 +228,38 @@ class RouterTests(unittest.TestCase):
     def test_8_stream_and_tokens(self):
         req = urllib.request.Request(f"http://127.0.0.1:{self.ports['a']}/v1/chat/completions",
                                      data=json.dumps({"model": "x", "stream": True, "messages": []}).encode(),
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json",
+                                              "Authorization": f"Bearer {self.key}"})
         with urllib.request.urlopen(req, timeout=20) as r:
             lines = [ln for ln in r if ln.startswith(b"data:")]
         self.assertEqual(len(lines), 6)
         self.ctl("poll")
         self.assertGreater(self.status()["tokens"]["all"][1], 0)
+
+    def test_9_api_key(self):
+        for port in (self.ports["router"], self.ports["a"], self.ports["b"]):
+            s, d = self.post(port, "/v1/chat/completions", {"model": "model-a", "messages": []}, key=False)
+            self.assertEqual((s, d["error"]["type"]), (401, "authentication_error"))
+            s, _ = self.post(port, "/v1/chat/completions", {"model": "model-a", "messages": []}, key=False,
+                             headers={"Authorization": "Bearer wrong"})
+            self.assertEqual(s, 401)
+        s, d = self.post(self.ports["router"], "/v1/chat/completions", {"model": "model-a", "messages": []}, key=False,
+                         headers={"x-api-key": self.key, "Host": "aibox.example.lan:10100"})
+        self.assertEqual(s, 200, "x-api-key, any host name")
+
+        def get(path, port=None, **h):
+            req = urllib.request.Request(f"http://127.0.0.1:{port or self.ports['router']}{path}", headers=h)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        self.assertEqual(get("/v1/models"), 401)
+        self.assertEqual(get("/v1/models", Authorization=f"Bearer {self.key}"), 200)
+        self.assertEqual(get("/health"), 200)
+        self.assertEqual(get("/"), 200, "the status page")
+        self.assertEqual(get("/router/status"), 200, "loopback: the manager reads it without a key")
+        self.assertEqual(get("/metrics", self.ports["a"]), 401)
 
 
 if __name__ == "__main__":
