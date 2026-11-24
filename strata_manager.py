@@ -120,14 +120,16 @@ def _model_key(reg: dict, name: str) -> str:
     return key
 
 
-def _public_host() -> str:
-    return os.environ.get("STRATA_MGR_PUBLIC_HOST") or os.uname().nodename
-
-
 def _chown_run_user(path: str) -> None:
     try:
         pw = pwd.getpwnam(sr.RUN_USER)
     except KeyError:
+        return
+    if not os.path.isdir(path):
+        try:
+            os.lchown(path, pw.pw_uid, pw.pw_gid)
+        except OSError:
+            pass
         return
     for root, dirs, files in os.walk(path):
         for n in [root] + [os.path.join(root, x) for x in dirs + files]:
@@ -178,8 +180,8 @@ def _key_required(reg: dict | None = None) -> bool:
 
 def _api_headers() -> dict:
     """The client API key for the public ports (root reads api.key)."""
-    keys = sr.read_api_keys()
-    return {"Authorization": f"Bearer {keys[0]}"} if keys else {}
+    keys = sr.load_api_keys()
+    return {"Authorization": f"Bearer {keys[0]['key']}"} if keys else {}
 
 
 def _ctl(op: str, timeout: float = 3700, **body) -> dict:
@@ -559,9 +561,9 @@ def cmd_init(args):
     for d in (sr.RUN_DIR, sr.BENCH_DIR, sr.LOG_DIR):
         os.makedirs(d, exist_ok=True)
     if sr.router_settings(reg)["require_api_key"]:
-        new = not sr.read_api_keys()
+        new = not os.path.exists(sr.API_KEYS_FILE)
         sr.ensure_api_keys()
-        print(f"  {'wrote ' if new else 'kept  '}  {sr.API_KEY_FILE} (the clients' API key: `strata_manager.py apikey`)")
+        print(f"  {'wrote ' if new else 'kept  '}  {sr.API_KEYS_FILE} (the clients' API keys: `strata_manager.py apikey`)")
     _chown_run_user(sr.MGR_DIR)
     _chown_run_user(sr.LOG_DIR)
     _seed_api_tester(reg, force=True)
@@ -721,8 +723,9 @@ def cmd_status(args):
           + (f"   swapping -> {r['swapping']}" if r["swapping"] else ""))
     if r["hold"]:
         print(f"  HOLD: {r['hold']['reason']} until {time.strftime('%H:%M', time.localtime(r['hold']['until']))}")
-    print("  API key: " + ("required (`strata_manager.py apikey` shows it)" if r.get("api_key")
-                           else "none: anyone who reaches the ports can use them"))
+    names = [k["name"] for k in st.get("api_keys") or []]
+    print("  API keys: " + (f"required; {len(names)} ({', '.join(names)}): `strata_manager.py apikey`" if r.get("api_key")
+                            else "none: anyone who reaches the ports can use them"))
     print()
     for k, m in st["models"].items():
         print(f"  {'●' if m['state'] == 'loaded' else '○'} {m['name']:<22} :{m['port']:<6} "
@@ -974,7 +977,7 @@ def cmd_settings(args):
     e = reg["engines"][m["engine"]]
     try:
         cfg = sr.build_run_config(key, m, prof, sr.router_settings(reg)["allowed_hosts"],
-                                  ["<api.key>"] if _key_required(reg) else ())
+                                  "<backend.key>" if _key_required(reg) else "")
     except sr.RegistryError as ex:
         _die(str(ex))
     argv = sr.frontend_argv(reg, key, prof, sr.run_config_path(key))
@@ -1362,13 +1365,15 @@ def cmd_doctor(args):
     except OSError:
         chk(st is None, "control token present (the router writes it at start)")
     if _key_required(reg):
-        try:
-            kst = os.stat(sr.API_KEY_FILE)
-            kown = pwd.getpwuid(kst.st_uid).pw_name
-            chk(kst.st_mode & 0o777 == 0o600 and kown == sr.RUN_USER and bool(sr.read_api_keys()),
-                f"API key file {sr.API_KEY_FILE} mode {kst.st_mode & 0o777:o} owner {kown}")
-        except OSError:
-            chk(False, f"API key file {sr.API_KEY_FILE} present", "`strata_manager.py apikey --rotate` writes one")
+        for f, what in ((sr.API_KEYS_FILE, "client API keys"), (sr.BACKEND_KEY_FILE, "backend key")):
+            try:
+                kst = os.stat(f)
+                kown = pwd.getpwuid(kst.st_uid).pw_name
+                chk(kst.st_mode & 0o777 == 0o600 and kown == sr.RUN_USER,
+                    f"{what} {f} mode {kst.st_mode & 0o777:o} owner {kown}")
+            except OSError:
+                chk(False, f"{what} {f} present", "the router writes it at start")
+        chk(bool(sr.load_api_keys()), "at least one client API key", "`strata_manager.py apikey new NAME`")
         if st:
             chk(bool(st["router"].get("api_key")), "router requires the API key",
                 "it started without one: strata_manager.py router restart")
@@ -1409,8 +1414,8 @@ def _seed_api_tester(reg: dict, force: bool = False) -> None:
         return
     doc = sr.read_json(API_TESTER_CFG, {}) or {}
     rs = sr.router_settings(reg)
-    keys = sr.read_api_keys() if rs["require_api_key"] else []
-    auth = keys[0] if keys else ""
+    keys = sr.load_api_keys() if rs["require_api_key"] else []
+    auth = keys[0]["key"] if keys else ""
     eps = [{"name": f"Strata router :{rs['port']} (model by name)", "url": f"http://localhost:{rs['port']}/v1",
             "auth": auth}]
     for k, m in reg["models"].items():
@@ -1422,41 +1427,132 @@ def _seed_api_tester(reg: dict, force: bool = False) -> None:
     sr.write_json(API_TESTER_CFG, doc, mode=0o600)
 
 
+# -------------------------------------------------------------- API keys
+def _save_keys(keys: list[dict]) -> None:
+    sr.save_api_keys(keys)
+    _chown_run_user(sr.API_KEYS_FILE)
+
+
+def _key_usage() -> dict:
+    """Usage per key id: live from the router, else what it last saved."""
+    st = _status(timeout=2)
+    if st is not None:
+        return {k["id"]: k for k in st.get("api_keys") or []}
+    return sr.read_json(sr.KEY_USAGE_FILE, {}) or {}
+
+
+def _ago(ts) -> str:
+    return "never" if not ts else f"{_fmt_secs(max(0, time.time() - ts))} ago"
+
+
+def _key_line(k: dict, u: dict) -> str:
+    req = u.get("requests") or 0
+    ip = f" from {u['last_ip']}" if u.get("last_ip") else ""
+    return (f"{k['name']:<18} {sr.mask_key(k['key']):<20} used {_ago(u.get('last_used')):<12}"
+            f"{req:>7} req{ip}")
+
+
+def _public_host(reg: dict) -> str:
+    """The name to show in client snippets: $STRATA_MGR_PUBLIC_HOST, router.allowed_hosts[0], the LAN IP's
+    DNS name, or the IP."""
+    if os.environ.get("STRATA_MGR_PUBLIC_HOST"):
+        return os.environ["STRATA_MGR_PUBLIC_HOST"]
+    names = sr.router_settings(reg).get("allowed_hosts") or []
+    if names:
+        return names[0]
+    ip = _lan_ip()
+    try:
+        return (socket.gethostbyaddr(ip)[0] if ip else socket.gethostname()).lower()
+    except OSError:
+        return ip or socket.gethostname()
+
+
+def _print_client_setup(reg: dict, key: str) -> None:
+    host = _public_host(reg)
+    rp = _router_port(reg)
+    ports = ", ".join(f":{m['port']} {k}" for k, m in reg["models"].items())
+    print(f"""  Base URL     http://{host}:{rp}/v1   ("model" picks: {', '.join(sr.model_names(k, m)[0] for k, m in reg['models'].items())})
+               one model per port: {ports}   (any host name works with a key)
+  Header       Authorization: Bearer {key}
+          or   x-api-key: {key}
+
+  OpenAI SDKs / most tools
+    OPENAI_BASE_URL=http://{host}:{rp}/v1  OPENAI_API_KEY={key}
+  Claude Code / Anthropic SDKs (Anthropic /v1/messages)
+    ANTHROPIC_BASE_URL=http://{host}:{rp}  ANTHROPIC_API_KEY={key}
+  curl
+    curl http://{host}:{rp}/v1/chat/completions -H 'Authorization: Bearer {key}' \\
+      -H 'Content-Type: application/json' -d '{{"model": "deepseek", "messages": [{{"role": "user", "content": "hi"}}]}}'
+  Web chat     http://{host}:<model port>/  asks for the key once.""")
+
+
+def _sync_api_testers(old: str, new: str) -> None:
+    """The API tester configs that carry a revoked key get the first remaining one."""
+    for path in (API_TESTER_CFG, "/root/.api_tester.json"):
+        doc = sr.read_json(path, None)
+        if not isinstance(doc, dict):
+            continue
+        hit = False
+        for e in doc.get("endpoints") or []:
+            if isinstance(e, dict) and e.get("auth") == old:
+                e["auth"], hit = new, True
+        if hit:
+            sr.write_json(path, doc, mode=0o600)
+            print(f"  updated {path}")
+
+
 def cmd_apikey(args):
-    """Show the clients' API key, or rotate / add one (the router restarts to pick it up)."""
+    """List, show, create, rename or revoke the clients' API keys. The router re-reads them: no restart."""
     reg = _reg()
     if not _key_required(reg):
-        print("  The router runs without a key (router.require_api_key is false in the registry).")
+        print("  The router runs without keys (router.require_api_key is false in the registry).")
         return
-    keys = sr.read_api_keys()
-    if not (args.rotate or args.add):
-        if not keys:
-            _die(f"no key yet in {sr.API_KEY_FILE}: `apikey --rotate` writes one")
-        ip = _lan_ip()
-        print(f"  API key ({sr.API_KEY_FILE}):\n")
+    act, name, new_name = args.action or "list", (args.name or "").strip(), (args.new_name or "").strip()
+    keys = sr.load_api_keys()
+    if act == "list":
+        usage = _key_usage()
+        print(f"  {len(keys)} client API key(s) in {sr.API_KEYS_FILE}\n")
         for k in keys:
-            print(f"    {k}")
-        print(f"""
-  Clients send it as  Authorization: Bearer <key>   (OpenAI SDKs: api_key=...)
-                  or  x-api-key: <key>               (Anthropic SDKs, Claude Code: ANTHROPIC_API_KEY)
-  Any host name works with the key: http://{ip or 'aibox'}:{_router_port(reg)}/v1 picks the model by name;
-  :{', :'.join(str(m['port']) for m in reg['models'].values())} serve one model each.
-  The web chat on a model's port asks for the key once.""")
+            print(f"  {_key_line(k, usage.get(sr.key_id(k['key']), {}))}")
+        print("\n  apikey show NAME | new NAME | rename NAME NEW | revoke NAME   (no restart needed)")
         return
-    new = sr.new_api_key()
-    keys = [new] if args.rotate else keys + [new]
-    sr.write_api_keys(keys)
-    _chown_run_user(sr.API_KEY_FILE)
-    print(f"  {'Replaced every key with' if args.rotate else 'Added'}: {new}")
-    _seed_api_tester(reg, force=True)
-    if args.no_restart:
-        print("  Takes effect at the next `strata_manager.py router restart` (that unloads the loaded model).")
+    if act == "new":
+        if not sr.valid_key_name(name):
+            _die("name the key after who uses it: letters, digits, space . _ @ - (up to 40), e.g. `apikey new analyst`")
+        if sr.find_api_key(keys, name):
+            _die(f"there is already a key named {name!r}")
+        k = {"name": name, "key": sr.new_api_key(), "created": time.strftime("%Y-%m-%d %H:%M")}
+        _save_keys(keys + [k])
+        print(f"  New key {name!r} (works now):\n\n    {k['key']}\n")
+        _print_client_setup(reg, k["key"])
         return
-    print("  Restarting the router (the loaded model, if any, is unloaded) ...")
-    r = _systemctl("restart", UNIT_NAME)
-    if r.returncode:
-        _die(f"systemctl restart {UNIT_NAME}: {r.stderr.strip()}")
-    print("  done.")
+    if not name:
+        _die(f"apikey {act} NAME (`apikey` lists them)")
+    k = sr.find_api_key(keys, name)
+    if k is None:
+        _die(f"no key {name!r}; there are: {', '.join(x['name'] for x in keys)}")
+    if act == "show":
+        u = _key_usage().get(sr.key_id(k["key"]), {})
+        print(f"  {k['name']}   created {k.get('created', '?')}   id {sr.key_id(k['key'])}   "
+              f"{u.get('requests') or 0} requests, last {_ago(u.get('last_used'))}"
+              + (f" from {u['last_ip']}" if u.get("last_ip") else "") + f"\n\n    {k['key']}\n")
+        _print_client_setup(reg, k["key"])
+    elif act == "rename":
+        if not sr.valid_key_name(new_name):
+            _die("apikey rename NAME NEW: letters, digits, space . _ @ - (up to 40)")
+        other = sr.find_api_key(keys, new_name)
+        if other is not None and other is not k:
+            _die(f"there is already a key named {new_name!r}")
+        k["name"] = new_name
+        _save_keys(keys)
+        print(f"  Renamed {name!r} -> {new_name!r} (the key itself is unchanged).")
+    elif act == "revoke":
+        rest = [x for x in keys if x is not k]
+        if not rest:
+            _die("that is the last key: make another first (`apikey new NAME`), then revoke this one")
+        _save_keys(rest)
+        print(f"  Revoked {k['name']!r}: requests with it get 401 from now on.")
+        _sync_api_testers(k["key"], rest[0]["key"])
 
 
 def _lan_ip() -> str:
@@ -1709,6 +1805,80 @@ def _tui_act_router(stdscr):
     tui.run_cmd(stdscr, cmd_router, _ns(action=action, lines=100, follow=False))
 
 
+def _tui_apikey_screen(reg: dict):
+    """The API key list: (header, items, keys); usage refreshes live."""
+    import curses
+    dim = curses.color_pair(_C_DIM)
+    keys = sr.load_api_keys()
+    usage = _key_usage()
+    hdr = [(f"{len(keys)} key(s) in {sr.API_KEYS_FILE}", dim),
+           ("Changes apply on the next request; nothing restarts or unloads.", dim),
+           ("", 0),
+           (f"  {'name':<18} {'key':<20} {'last used':<17}{'requests':>8}  from", curses.A_BOLD)]
+    items = []
+    for k in keys:
+        u = usage.get(sr.key_id(k["key"]), {})
+        attr = curses.color_pair(_C_GREEN) if u.get("last_used") and time.time() - u["last_used"] < 3600 else 0
+        items.append((_key_line(k, u), attr))
+    items += [("+ New key", curses.A_BOLD), ("Client setup (base URLs, env vars, curl)", 0), ("Back", dim)]
+    return hdr, items, keys
+
+
+def _tui_act_apikeys(stdscr):
+    import curses
+    reg = _reg()
+    if not _key_required(reg):
+        tui.pause(stdscr, "The router runs without keys (router.require_api_key is false in the registry). "
+                          "Press Enter ...")
+        return
+    sel = 0
+    while True:
+        hdr, items, keys = _tui_apikey_screen(reg)
+        n = len(keys)
+
+        def refresh():
+            h2, i2, k2 = _tui_apikey_screen(reg)
+            return (h2, i2) if len(k2) == n else (h2, None)
+        i = tui.select(stdscr, "API keys", items, header=hdr, refresh_cb=refresh, refresh_ms=5000, start=sel)
+        if i < 0 or i == n + 2:
+            return
+        sel = i
+        if i == n:
+            name = tui.text(stdscr, "Name for the new key (who or what uses it, e.g. analyst): ")
+            if name:
+                tui.run_cmd(stdscr, cmd_apikey, _ns(action="new", name=name, new_name=None))
+            continue
+        if i == n + 1:
+            tui.run_cmd(stdscr, lambda: (print("  (use your own key in place of <key>; `show` prints one)\n"),
+                                         _print_client_setup(reg, "<key>")))
+            continue
+        k = keys[i]
+        u = _key_usage().get(sr.key_id(k["key"]), {})
+        info = [(f"{k['name']}   {sr.mask_key(k['key'])}   id {sr.key_id(k['key'])}", curses.A_BOLD),
+                (f"created {k.get('created', '?')}   {u.get('requests') or 0} requests   last used "
+                 f"{_ago(u.get('last_used'))}" + (f" from {u['last_ip']}" if u.get("last_ip") else ""), 0)]
+        j = tui.select(stdscr, f"Key: {k['name']}", [("Show the full key + client setup", 0), ("Rename", 0),
+                                                     ("Revoke", curses.color_pair(_C_RED)), ("Back", 0)],
+                       header=info)
+        if j == 0:
+            tui.run_cmd(stdscr, cmd_apikey, _ns(action="show", name=k["name"], new_name=None))
+        elif j == 1:
+            new = tui.text(stdscr, f"New name for {k['name']!r}: ")
+            if new and new != k["name"]:
+                tui.run_cmd(stdscr, cmd_apikey, _ns(action="rename", name=k["name"], new_name=new))
+        elif j == 2:
+            explain = ["Clients using it get 401 from the next request. " + (
+                           f"It was last used {_ago(u.get('last_used'))}"
+                           + (f" from {u['last_ip']}." if u.get("last_ip") else ".")
+                           if u.get("last_used") else "It has never been used."),
+                       "This can't be undone; a new key is a new value."]
+            if n == 1:
+                tui.pause(stdscr, "That is the last key: make another first. Press Enter ...")
+            elif tui.confirm(stdscr, f"Revoke {k['name']!r}?", default=False, explain=explain):
+                tui.run_cmd(stdscr, cmd_apikey, _ns(action="revoke", name=k["name"], new_name=None))
+                sel = 0
+
+
 def _tui_act_api_tester(stdscr):
     _seed_api_tester(_reg())
     tui.shell_out(stdscr, ["bash", API_TESTER], pause_after=False)
@@ -1810,6 +1980,7 @@ def _tui_main(stdscr):
         ("Groups / boot group", _tui_act_groups),
         ("Token usage", lambda s: tui.run_cmd(s, cmd_tokens, _ns(poll=True))),
         ("View logs", _tui_act_logs),
+        ("API keys", _tui_act_apikeys),
         ("API tester", _tui_act_api_tester),
         ("Router service", _tui_act_router),
         ("Environment check", lambda s: tui.run_cmd(s, cmd_doctor, None)),
@@ -1957,11 +2128,10 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.set_defaults(fn=cmd_init)
     s = sub.add_parser("doctor", help="check the install end to end")
     s.set_defaults(fn=cmd_doctor)
-    s = sub.add_parser("apikey", help="show the clients' API key; --rotate replaces it, --add adds another")
-    g = s.add_mutually_exclusive_group()
-    g.add_argument("--rotate", action="store_true", help="a new key; the old ones stop working")
-    g.add_argument("--add", action="store_true", help="another key; the old ones keep working")
-    s.add_argument("--no-restart", action="store_true", help="don't restart the router now")
+    s = sub.add_parser("apikey", help="the clients' API keys: list | show NAME | new NAME | rename NAME NEW | revoke NAME")
+    s.add_argument("action", nargs="?", choices=["list", "show", "new", "rename", "revoke"], default="list")
+    s.add_argument("name", nargs="?")
+    s.add_argument("new_name", nargs="?")
     s.set_defaults(fn=cmd_apikey)
     s = sub.add_parser("api-tester", help="the whiptail API tester, seeded with the router's ports")
     s.set_defaults(fn=cmd_api_tester)

@@ -215,7 +215,7 @@ def confirm(stdscr, question, *, default=True, explain=None):
     if explain:
         header = [(line, 0) for line in explain]
     title = question + ("  [default: Yes]" if default else "  [default: No]")
-    idx = select(stdscr, title, items, header=header)
+    idx = select(stdscr, title, items, header=header, start=0 if default else 1)   # the cursor on the default
     if idx == -1:
         return default
     return idx == 0

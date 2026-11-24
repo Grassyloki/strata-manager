@@ -28,6 +28,7 @@ Standard library only.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -81,7 +82,10 @@ TOKENS_FILE = os.path.join(MGR_DIR, "tokens.json")
 GROUPS_FILE = os.path.join(MGR_DIR, "groups.json")
 BENCH_DIR = os.path.join(MGR_DIR, "bench")
 CONTROL_TOKEN_FILE = os.path.join(MGR_DIR, "control.token")
-API_KEY_FILE = os.path.join(MGR_DIR, "api.key")     # the clients' API key(s), one per line (0600)
+API_KEYS_FILE = os.path.join(MGR_DIR, "api_keys.json")   # the clients' named API keys (0600)
+LEGACY_API_KEY_FILE = os.path.join(MGR_DIR, "api.key")    # the first format: one key per line
+BACKEND_KEY_FILE = os.path.join(MGR_DIR, "backend.key")   # the router -> frontends key (0600)
+KEY_USAGE_FILE = os.path.join(MGR_DIR, "key_usage.json")  # per key: requests, last used, from where
 LOG_DIR = _env("STRATA_MGR_LOG_DIR", os.path.join(STRATA_ROOT, "logs", "servers"))
 RUN_HOME = _env("STRATA_MGR_RUN_HOME", os.path.join(STRATA_ROOT, "home"))
 ROUTER_LOG = os.path.join(LOG_DIR, "router.log")
@@ -110,7 +114,7 @@ ROUTER_DEFAULTS = {
     "unload_wait_s": 600,         # how long an unload waits for a running turn before killing
     "fail_backoff_s": 30,         # after a failed load, refuse that model this long
     "default_model": "",          # router port: the model for a request that names none
-    "require_api_key": True,      # every API request needs a key from api.key (Bearer or x-api-key)
+    "require_api_key": True,      # every API request needs a client key from api_keys.json (Bearer or x-api-key)
     "allowed_hosts": [],          # without a key: extra DNS names clients use (the DNS-rebinding check)
 }
 
@@ -339,39 +343,100 @@ def run_config_path(key: str) -> str:
     return os.path.join(RUN_DIR, f"{key}.json")
 
 
-def read_api_keys() -> list[str]:
-    """The keys in api.key: one per line, blank lines and # comments skipped."""
-    try:
-        with open(API_KEY_FILE) as f:
-            return [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
-    except OSError:
-        return []
+class ApiKeyError(RegistryError):
+    pass
 
 
 def new_api_key() -> str:
     return "sk-strata-" + secrets.token_urlsafe(24)
 
 
-def write_api_keys(keys: list[str]) -> None:
-    os.makedirs(MGR_DIR, exist_ok=True)
-    tmp = f"{API_KEY_FILE}.tmp.{os.getpid()}"
+def key_id(key: str) -> str:
+    """A short stable id for a key that does not reveal it (status, usage, logs)."""
+    return hashlib.sha256(key.encode()).hexdigest()[:10]
+
+
+def mask_key(key: str) -> str:
+    return key if len(key) < 20 else f"{key[:14]}…{key[-4:]}"
+
+
+def _write_private(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write("# Strata router API keys, one per line. Clients send one as\n"
-                "# 'Authorization: Bearer <key>' or 'x-api-key: <key>'. Restart the router after editing.\n")
-        f.writelines(k + "\n" for k in keys)
-    os.replace(tmp, API_KEY_FILE)
+        f.write(text)
+    os.replace(tmp, path)
 
 
-def ensure_api_keys() -> list[str]:
-    keys = read_api_keys()
+def load_api_keys() -> list[dict]:
+    """The clients' keys: [{"name", "key", "created"}]. Reads the first format (api.key) if that is all there is."""
+    doc = read_json(API_KEYS_FILE, None)
+    if isinstance(doc, dict):
+        return [k for k in doc.get("keys") or [] if isinstance(k, dict) and k.get("key")]
+    try:
+        with open(LEGACY_API_KEY_FILE) as f:
+            lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        made = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(LEGACY_API_KEY_FILE).st_mtime))
+    except OSError:
+        return []
+    return [{"name": "default" if i == 0 else f"key{i + 1}", "key": k, "created": made}
+            for i, k in enumerate(lines)]
+
+
+def save_api_keys(keys: list[dict]) -> None:
+    names = [k["name"].lower() for k in keys]
+    if len(set(names)) != len(names):
+        raise ApiKeyError("two keys have the same name")
+    _write_private(API_KEYS_FILE, json.dumps({
+        "_note": "Strata router client API keys. Clients send one as 'Authorization: Bearer <key>' or "
+                 "'x-api-key: <key>'. The router re-reads this file on change: no restart needed.",
+        "keys": keys}, indent=1) + "\n")
+    try:
+        os.unlink(LEGACY_API_KEY_FILE)
+    except OSError:
+        pass
+
+
+def ensure_api_keys() -> list[dict]:
+    keys = load_api_keys()
     if not keys:
-        keys = [new_api_key()]
-        write_api_keys(keys)
+        keys = [{"name": "default", "key": new_api_key(), "created": time.strftime("%Y-%m-%d %H:%M")}]
+    if not os.path.exists(API_KEYS_FILE):
+        save_api_keys(keys)
     return keys
 
 
-def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_keys=()) -> dict:
+def find_api_key(keys: list[dict], ref: str) -> dict | None:
+    """A key by name (any case), id, or the key itself."""
+    ref = ref.strip()
+    for k in keys:
+        if ref.lower() == k["name"].lower() or ref == key_id(k["key"]) or ref == k["key"]:
+            return k
+    return None
+
+
+def valid_key_name(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._@-]{0,39}", name or ""))
+
+
+def backend_key(create: bool = True) -> str:
+    """The key the router gives the frontends and sends them: clients never see it."""
+    try:
+        with open(BACKEND_KEY_FILE) as f:
+            k = f.read().strip()
+        if k:
+            return k
+    except OSError:
+        pass
+    if not create:
+        return ""
+    k = "sk-strata-backend-" + secrets.token_urlsafe(24)
+    _write_private(BACKEND_KEY_FILE, k + "\n")
+    return k
+
+
+def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: str = "") -> dict:
     """The engine run config for a model under a profile (not written)."""
     eff = effective_profile(m, profile)
     base_path = resolve(eff["config"])
@@ -405,9 +470,10 @@ def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_keys=(
         if n not in hosts:
             hosts.append(n)
     cfg["allowed_hosts"] = hosts
-    if api_keys:
-        # The frontend checks the same key (its web chat asks for it), which also turns its Host check off.
-        cfg["api_key"] = list(api_keys)
+    if api_key:
+        # The router's backend key: the frontend checks it (the router swaps a client's key for it), and a
+        # frontend with a key skips its Host check.
+        cfg["api_key"] = api_key
     else:
         cfg.pop("api_key", None)
     cfg["_strata_manager"] = {"model": key, "profile": profile, "base": base_path,

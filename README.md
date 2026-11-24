@@ -42,24 +42,38 @@ everything the frontend serves passes through: OpenAI `/v1/chat/completions`,
 
 `http://aibox:10100/` is a status page; `/router/status` is the same as JSON.
 
-### The API key
+### API keys
 
-- The keys are in `/mnt/stor1/strata/manager/api.key` (one per line, 0600,
-  owner strata). `apikey --rotate` replaces them, `apikey --add` adds one
-  (for a second client you may want to revoke later). Both restart the router,
-  which unloads the loaded model; `--no-restart` waits for the next restart.
-- The router checks the key before anything else, so a request without it
-  can't start a swap. It also writes the key into every run config, so the
-  frontends check it too and skip their Host-name (DNS-rebinding) check.
+Manage them in the TUI (**API keys**) or with `apikey`:
+
+```
+python strata_manager.py apikey                      # list: name, masked key, last used, requests, from where
+python strata_manager.py apikey new analyst          # a key per client; prints it + base URLs / env vars / curl
+python strata_manager.py apikey show analyst         # the full key again, with the client setup
+python strata_manager.py apikey rename analyst lab-analyst
+python strata_manager.py apikey revoke analyst       # 401 from its next request (the last key can't go)
+```
+
+Changes apply on the next request: the router re-reads
+`/mnt/stor1/strata/manager/api_keys.json` (0600, owner strata) when it
+changes, so nothing restarts and nothing unloads. Give each client its own
+key: the usage columns then tell you who still uses a key before you revoke
+it, and revoking one doesn't break the others.
+
+- The router checks the client's key before anything else, so a request
+  without one can't start a swap. It then swaps the client's key for the
+  **backend key** (`backend.key`), which is all the frontends know: client
+  keys never reach them, and a frontend with a key skips its Host-name
+  (DNS-rebinding) check.
 - Without a key: `/health`, the router's status page, and the web chat's
   pages and files (the web chat asks for the key once and sends it). On the
   box itself `/router/status` also works without one (the manager reads it).
   Everything else (`/v1/*`, `/api/*`, `/metrics`, every POST) answers `401`.
-- With the key, Maya's model download and delete endpoints work over the
+- With a key, Maya's model download and delete endpoints work over the
   network too, as Maya allows them with a key.
-- `"require_api_key": false` in the registry's `router` block turns the key
-  off (then the frontends' Host check is back; add extra names to
-  `router.allowed_hosts`).
+- `"require_api_key": false` in the registry's `router` block turns keys off
+  (then the frontends' Host check is back; add extra names to
+  `router.allowed_hosts`). That one needs `router restart`.
 
 ## How the GPUs are shared
 
@@ -106,7 +120,7 @@ python strata_manager.py settings deepseek --profile full   # full command, engi
 python strata_manager.py tokens [--poll]
 python strata_manager.py logs router|deepseek [--engine] [-f]
 python strata_manager.py groups save 2 --name "..." ; groups restore 2 ; autostart set 2
-python strata_manager.py apikey [--rotate|--add]             # the clients' API key
+python strata_manager.py apikey [new|show|rename|revoke NAME]  # the clients' API keys
 python strata_manager.py doctor
 python strata_manager.py router install|restart|status|logs
 ```
@@ -165,7 +179,8 @@ three models with default profiles, unloaded, as the boot slot.
   state.json      the router's state (served, profile, pin, hold)
   tokens.json     token history      bench/        benchmark results
   control.token   the control API's token (0600)
-  api.key         the clients' API key(s) (0600)
+  api_keys.json   the clients' API keys (0600)   key_usage.json  per key: requests, last used
+  backend.key     the router's key for the frontends (0600)
 /mnt/stor1/strata/logs/servers/   router.log, <model>.log (frontend), <model>-engine.log
 /usr/local/lib/strata-manager/    the installed router (`router install` copies it: the
                                   strata account cannot read /root)

@@ -21,6 +21,7 @@ a, _ = ap.parse_known_args()
 cfg = json.load(open(a.config))
 API = cfg.get("api", "strata")
 NAME = cfg.get("model_name", "fake")
+KEY = cfg.get("api_key") or ""             # like the real frontends: when set, everything but /health needs it
 state = {"loaded": not a.lazy and API == "maya", "busy": 0, "in": 0, "out": 0, "since": time.time(), "loads": 0}
 lock = threading.Lock()
 
@@ -47,7 +48,16 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _authorized(self) -> bool:
+        p = self.path.split("?")[0]
+        if not KEY or p in ("/health", "/whoami") or self.headers.get("Authorization") == f"Bearer {KEY}":
+            return True
+        self._json(401, {"error": {"type": "authentication_error", "message": "fake: wrong key"}})
+        return False
+
     def do_GET(self):
+        if not self._authorized():
+            return
         p = self.path.split("?")[0]
         if p == "/v1/status":
             return self._json(200, {"loaded": state["loaded"], "model": NAME})
@@ -60,10 +70,14 @@ class H(BaseHTTPRequestHandler):
                                     "fake": {"loads": state["loads"]}})
         if p == "/whoami":
             return self._json(200, {"model": NAME, "host": self.headers.get("Host"),
-                                    "xff": self.headers.get("X-Forwarded-For")})
+                                    "xff": self.headers.get("X-Forwarded-For"),
+                                    "auth": self.headers.get("Authorization"), "xkey": self.headers.get("x-api-key")})
         self._json(404, {"error": "nf"})
 
     def do_POST(self):
+        if not self._authorized():
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            return
         p = self.path.split("?")[0]
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         if p in ("/load", "/models/load"):

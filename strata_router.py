@@ -64,8 +64,9 @@ LOOPBACK_ONLY_POST = {"/api/pull", "/api/pull/cancel", "/api/delete"}
 # frontends check the same key on their own API, as the web chat sends it.
 API_PREFIXES = ("/v1", "/api", "/models", "/metrics", "/router", "/tool-media")
 PUBLIC_PATHS = {"/health", "/v1/health"}
-# The router's own calls to the frontends carry the key once the frontends have one.
+# The router's own calls to the frontends carry the backend key once the frontends have one.
 BACKEND_HEADERS: dict[str, str] = {}
+CLIENT_AUTH_HEADERS = ("authorization", "x-api-key")
 
 _log_lock = threading.Lock()
 
@@ -242,6 +243,84 @@ def bhttp(port: int, method: str, path: str, body: dict | None = None, timeout: 
 
 
 # =============================================================================
+# CLIENT KEYS
+# =============================================================================
+class ClientKeys:
+    """The clients' API keys (api_keys.json), re-read whenever the file changes, and what each is used for.
+
+    The frontends never see these: they get the backend key, and the router swaps a client's valid key for it.
+    So adding or revoking a key takes effect on the next request, without a restart."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        self.lock = threading.Lock()
+        self.sig = None
+        self.keys: list[tuple[bytes, str, dict]] = []     # (key, id, entry)
+        usage = sr.read_json(sr.KEY_USAGE_FILE, {}) or {}
+        self.usage: dict[str, dict] = usage if isinstance(usage, dict) else {}
+        self.dirty = False
+        if enabled:
+            sr.ensure_api_keys()
+            self.refresh(force=True)
+
+    def _sig(self):
+        try:
+            st = os.stat(sr.API_KEYS_FILE)
+            return st.st_mtime_ns, st.st_size, st.st_ino
+        except OSError:
+            return None
+
+    def refresh(self, force: bool = False) -> None:
+        sig = self._sig()
+        if sig is None and self.keys:
+            return                                    # mid-replace or deleted: keep the last known keys
+        if not force and sig == self.sig:
+            return
+        try:
+            entries = sr.load_api_keys()
+        except (OSError, ValueError) as e:
+            log(f"api keys: can't read {sr.API_KEYS_FILE}: {e}; keeping the last known keys")
+            return
+        with self.lock:
+            self.keys = [(e["key"].encode(), sr.key_id(e["key"]), e) for e in entries]
+            self.sig = sig
+        log(f"api keys: {len(entries)} ({', '.join(e['name'] for e in entries) or 'none: every request is refused'})")
+
+    def match(self, given: str, ip: str) -> dict | None:
+        if not given:
+            return None
+        self.refresh()
+        g = given.encode()
+        with self.lock:
+            for k, kid, e in self.keys:
+                if secrets.compare_digest(g, k):
+                    u = self.usage.setdefault(kid, {"requests": 0})
+                    u["requests"] = int(u.get("requests", 0)) + 1
+                    u["last_used"] = int(time.time())
+                    u["last_ip"] = ip
+                    self.dirty = True
+                    return e
+        return None
+
+    def save(self) -> None:
+        with self.lock:
+            if not self.dirty:
+                return
+            doc, self.dirty = dict(self.usage), False
+        try:
+            sr.write_json(sr.KEY_USAGE_FILE, doc, 0o600)
+        except OSError as e:
+            log(f"api keys: can't save usage: {e}")
+
+    def summary(self) -> list[dict]:
+        self.refresh()
+        with self.lock:
+            return [{"id": kid, "name": e["name"], "created": e.get("created", ""),
+                     **{f: self.usage.get(kid, {}).get(f) for f in ("requests", "last_used", "last_ip")}}
+                    for _, kid, e in self.keys]
+
+
+# =============================================================================
 # TOKENS
 # =============================================================================
 _TOK_HOUR, _TOK_DAY = 3600, 86400
@@ -389,11 +468,12 @@ class Router:
         self.stop_evt = threading.Event()
         self.tokens = TokenBook()
         self.token = self._control_token()
-        # Read once: the frontends get the keys when they start, so a change needs a router restart.
-        self.api_keys = sr.ensure_api_keys() if self.rs.get("require_api_key", True) else []
+        need_key = bool(self.rs.get("require_api_key", True))
+        self.keys = ClientKeys(need_key)
+        self.backend_key = sr.backend_key() if need_key else ""
         BACKEND_HEADERS.clear()
-        if self.api_keys:
-            BACKEND_HEADERS["Authorization"] = f"Bearer {self.api_keys[0]}"
+        if self.backend_key:
+            BACKEND_HEADERS["Authorization"] = f"Bearer {self.backend_key}"
         self.main_server: ProxyServer | None = None
         self.uid = os.geteuid()
         self._restore(boot)
@@ -524,7 +604,7 @@ class Router:
                 kill_tree(pid, 20)
             else:
                 raise Busy(f"backend port {port} is held by pid {pid} ({cmd[:80]})", 60)
-        cfg = sr.build_run_config(b.key, m, b.profile, self.rs["allowed_hosts"], self.api_keys)
+        cfg = sr.build_run_config(b.key, m, b.profile, self.rs["allowed_hosts"], self.backend_key)
         path = sr.run_config_path(b.key)
         sr.write_json(path, cfg, 0o600)          # it holds the API key
         argv = sr.frontend_argv(self.reg, b.key, b.profile, path)
@@ -955,6 +1035,7 @@ class Router:
                 self._monitor_once()
                 if time.time() - last_save > 30:
                     self.tokens.save()
+                    self.keys.save()
                     last_save = time.time()
             except Exception:  # noqa: BLE001 -- the monitor must survive anything
                 log("monitor: " + traceback.format_exc())
@@ -1054,12 +1135,13 @@ class Router:
                        "owner": self.owner.key if self.owner else None,
                        "owner_since_s": int(time.monotonic() - self.owner_since) if self.owner else None,
                        "swapping": self.swapping,
-                       "api_key": bool(self.api_keys),
+                       "api_key": self.keys.enabled,
                        "hold": ({"until": int(self.hold_until), "reason": self.hold_reason}
                                 if self.held() else None),
                        "settings": self.rs},
             "models": models,
             "tokens": self.tokens.summary(),
+            "api_keys": self.keys.summary() if self.keys.enabled else [],
         }
 
     # ---------------------------------------------------------------- shutdown
@@ -1069,6 +1151,7 @@ class Router:
         log("router stopping")
         self.save_state()
         self.tokens.save()
+        self.keys.save()
         for b in self.backends.values():
             if self.proc_alive(b):
                 self.poll_metrics(b)
@@ -1130,6 +1213,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: ProxyServer
     server_version = "strata-router/" + VERSION
+    authed = False                       # this request carried a valid client key
 
     def log_message(self, fmt, *args):   # the frontends log requests; the router logs decisions
         pass
@@ -1168,13 +1252,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _key_ok(self) -> bool:
-        keys = self.server.router.api_keys
-        if not keys:
-            return True
+    def _client_key(self) -> dict | None:
+        """The client's key entry when it sent a valid one (Bearer or x-api-key)."""
         auth = self.headers.get("Authorization") or ""
         given = auth[7:].strip() if auth.lower().startswith("bearer ") else (self.headers.get("x-api-key") or "").strip()
-        return bool(given) and any(secrets.compare_digest(given.encode(), k.encode()) for k in keys)
+        return self.server.router.keys.match(given, self._client_ip())
 
     def _needs_key(self, path: str) -> bool:
         if self.command == "OPTIONS" or path in PUBLIC_PATHS and self.command in ("GET", "HEAD"):
@@ -1232,7 +1314,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         router = self.server.router
         path = urlsplit(self.path).path.rstrip("/") or "/"
         b = self.server.backend
-        if self._needs_key(path) and not self._key_ok():
+        self.authed = router.keys.enabled and self._client_key() is not None
+        if router.keys.enabled and not self.authed and self._needs_key(path):
             return self._send_json(401, {"type": "error", "error": {
                 "type": "authentication_error", "code": "invalid_api_key",
                 "message": "missing or wrong API key: send 'Authorization: Bearer <key>' or 'x-api-key: <key>'"}},
@@ -1426,7 +1509,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         router = self.server.router
         if not b.enabled:
             raise Busy(f"{b.key} is stopped", 0)
-        if self.command == "POST" and path in LOOPBACK_ONLY_POST and not router.api_keys and not self._loopback():
+        if self.command == "POST" and path in LOOPBACK_ONLY_POST and not router.keys.enabled and not self._loopback():
             return self._send_json(403, {"error": {"message": f"{path} only from this machine"}})
         if self.command == "POST" and (path in UNLOAD_POST or path in LOAD_POST) and self._foreign_origin():
             return self._send_json(403, {"error": {"message": "load/unload only from this server's own page"}})
@@ -1467,12 +1550,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in HOP_BY_HOP and k.lower() != "content-length"}
+            if router.keys.enabled:
+                # The frontends know only the backend key: a client's valid key is swapped for it, anything
+                # else is dropped (the frontend then answers its own public pages, 401 for the rest).
+                headers = {k: v for k, v in headers.items() if k.lower() not in CLIENT_AUTH_HEADERS}
+                if self.authed and router.backend_key:
+                    headers["Authorization"] = f"Bearer {router.backend_key}"
             headers["X-Forwarded-For"] = self._client_ip()
             headers["X-Forwarded-Proto"] = "http"
             if body is not None:
                 headers["Content-Length"] = str(len(body))
             try:
-                conn.request(self.command, self.path, body=body, headers=headers)
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        conn.request(self.command, self.path, body=body, headers=headers)
+                        break
+                    except ConnectionRefusedError:
+                        # A frontend that has just been started is not listening yet.
+                        if time.monotonic() > deadline or not router.proc_alive(b):
+                            raise
+                        conn.close()
+                        time.sleep(0.25)
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException) as e:
                 return self._send_json(502, {"type": "error", "error": {

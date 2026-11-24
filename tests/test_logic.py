@@ -77,7 +77,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertIn("localhost", cfg["allowed_hosts"])
         self.assertNotIn("api_key", cfg)
-        self.assertEqual(sr.build_run_config("k", m, "c", api_keys=["sk-1"])["api_key"], ["sk-1"])
+        self.assertEqual(sr.build_run_config("k", m, "c", api_key="sk-b")["api_key"], "sk-b")
         self.assertEqual(sr.effective_profile(m, "b")["desc"], "base")
         m["profiles"]["a"]["extends"] = "c"
         with self.assertRaises(sr.RegistryError):
@@ -128,7 +128,7 @@ class RouterTests(unittest.TestCase):
                 time.sleep(0.2)
         with open(sr.CONTROL_TOKEN_FILE) as f:
             cls.token = f.read().strip()
-        cls.key = sr.read_api_keys()[0]
+        cls.key = sr.load_api_keys()[0]["key"]
 
     @classmethod
     def tearDownClass(cls):
@@ -260,6 +260,42 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(get("/"), 200, "the status page")
         self.assertEqual(get("/router/status"), 200, "loopback: the manager reads it without a key")
         self.assertEqual(get("/metrics", self.ports["a"]), 401)
+
+    def test_10_keys_live_and_swapped(self):
+        # The frontend sees the backend key, never the client's. (This test runs first, while the router is
+        # still starting the frontends: the router waits for one that is not listening yet.)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.ports['a']}/whoami",
+                                     headers={"x-api-key": self.key})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read())
+        self.assertEqual(d["auth"], f"Bearer {sr.backend_key(create=False)}")
+        self.assertIsNone(d["xkey"])
+        # A new key works on the next request, a revoked one stops working: no restart.
+        keys = sr.load_api_keys()
+        new = {"name": "unit", "key": sr.new_api_key(), "created": "now"}
+        sr.save_api_keys(keys + [new])
+        s, _ = self.post(self.ports["a"], "/v1/chat/completions", {"messages": []}, key=False,
+                         headers={"Authorization": f"Bearer {new['key']}"})
+        self.assertEqual(s, 200)
+        sr.save_api_keys(keys)
+        s, _ = self.post(self.ports["a"], "/v1/chat/completions", {"messages": []}, key=False,
+                         headers={"Authorization": f"Bearer {new['key']}"})
+        self.assertEqual(s, 401)
+        self.assertEqual(self.chat(self.ports["a"])[0], 200, "the remaining key still works")
+        # Usage is counted per key (by id; the status never shows a key).
+        st = self.status()
+        self.assertNotIn(self.key, json.dumps(st))
+        mine = [k for k in st["api_keys"] if k["id"] == sr.key_id(self.key)][0]
+        self.assertGreater(mine["requests"], 0)
+        self.assertEqual(mine["last_ip"], "127.0.0.1")
+
+    def test_11_key_names(self):
+        keys = [{"name": "Analyst", "key": "sk-a"}, {"name": "b", "key": "sk-b"}]
+        self.assertIs(sr.find_api_key(keys, "analyst"), keys[0])
+        self.assertIs(sr.find_api_key(keys, sr.key_id("sk-b")), keys[1])
+        self.assertFalse(sr.valid_key_name(""))
+        self.assertFalse(sr.valid_key_name("bad/name"))
+        self.assertTrue(sr.valid_key_name("claude code@laptop"))
 
 
 if __name__ == "__main__":
