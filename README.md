@@ -57,6 +57,43 @@ in the table are noise. (These were measured one request at a time with the
 profiles keep 1536/2048 MiB back, see "Requests at once".) Below 512 MiB free
 the driver may page VRAM out and decode would collapse.
 
+### 1M context (DeepSeek, GLM)
+
+DeepSeek-V4.1-Flash and GLM-5.3-Flash are both trained for 1,048,576 tokens
+(DS: `max_position_embeddings`, YaRN 64K x16; GLM: the GGUF's
+`context_length`). The profiles `deepseek/prod-1m` and `glm/maya-m-1m` are
+`prod` / `maya-m` with `--max-context 1048576`. They are profiles, not
+separate models, so a client gets 1M only while that profile is the one
+running (`restart deepseek --profile prod-1m`).
+
+The cost is small. DS's KV (compressed attention) grows from ~0.25 GB to
+~1.9 GB for 2 at once, so the VRAM expert cache drops from 1999 to 1891
+slots (~890 MiB stays free per GPU). GLM keeps 32K cells per layer in VRAM
+and streams the rest of the KV from host RAM (`--kv-streaming on`).
+
+Measured 2026-11-25 (`benchmark MODEL --profile ... --prompt-tokens ...`,
+plus one ~1.0M prompt each). Times where another client's request swapped
+the GPUs away have the swap's wait taken out:
+
+| | DS prod (128K) | DS prod-1m | GLM maya-m (64K) | GLM maya-m-1m |
+|---|---|---|---|---|
+| decode code / chat / agent (tok/s) | 35.9 / 27.8 / 33.5 | 37.2 / 27.4 / 32.7 | 38.5 / 39.3 / 41.3 | 37.2 / 37.7 / 39.1 |
+| ~25K prompt: prefill tok/s (TTFT) | 289 (85 s) | 292 (85 s) | 865 (30 s) | 786 (34 s) |
+| ~100K | - | 408 (4.1 min) | - | 873 (2.0 min) |
+| ~200K | - | 406 (8.3 min) | - | 887 (4.0 min) |
+| ~400K | - | 387 (17.5 min) | - | 873 (8.2 min) |
+| ~730K (DS 714K, GLM 753K) | - | 365 (32.6 min) | - | 778 (16.1 min) |
+| ~1.0M (DS 1,000,273, GLM 1,001,974) | - | 339 (49 min) | - | 681 (24.5 min) |
+| decode after the long prompt (tok/s) | 23 | 22-23 to 400K, 22 at 714K, 20 at 1M | 27 | 25-26 to 431K, 21.5 at 753K, 18.9 at 1M |
+| load | 39-51 s | 47-50 s | 47-107 s | 42-51 s |
+
+The answers at 1M were correct (both found the right records). The
+benchmark filler comes out at ~0.79 (DS) / ~0.84 (GLM) of the token count it
+aims for, so ask for ~1.26M / ~1.2M to get 1M. DS's 1M first token (49 min)
+is close to the 3600 s socket timeout in the router's proxy and in the
+benchmark; Maya sends keep-alives every 10 s while reading, but a slower DS
+read (e.g. both slots busy with long prompts) could reach it.
+
 All public ports listen on 0.0.0.0 and need the **API key**
 (`strata_manager.py apikey` shows it), sent as `Authorization: Bearer <key>`
 (OpenAI SDKs) or `x-api-key: <key>` (Anthropic SDKs, Claude Code's
@@ -238,9 +275,11 @@ edits no longer change production:
 |---|---|---|---|
 | deepseek | **prod** | `configs/deepseek/ud-q8.json` (= `strata/configs/dsv41-ud-q8.json`) | UD-Q8_K_XL, DSpark on, tp 1, 5 experts, 16K prefill chunks, 128K ctx |
 | deepseek | full | prod + `--experts 6` | full quality, a little slower |
+| deepseek | prod-1m | prod + `--max-context 1048576` | the full native 1M context (see "1M context"): same decode, 1M prompt ≈ 49 min |
 | glm | **maya-m** | `configs/glm/maya-m.json` | Maya-M + `MAYA_GLM_PCIE_SHARE=0.10`, 64K ctx |
 | glm | maya-l | `configs/glm/maya-l.json` | Maya-L + `PCIE_SHARE=0` |
 | glm | maya-m-fast | maya-m + `MAYA_GLM_ROUTE_AFFINITY=0.2` | ~50 tok/s, **lossy** |
+| glm | maya-m-1m | maya-m + `--max-context 1048576` | the full native 1M context (see "1M context"): decode ~3% slower, 1M prompt ≈ 25 min |
 | flashnext | **best** | `configs/flashnext/ud-q4_k_xl.json` (= `flashnext-best.json`) | UD-Q4_K_XL + DFlash2, GPU1 peer tier, kv int8, 64K ctx |
 
 `profiles MODEL --add NAME [--extends P | --config FILE] --arg=--flag=value --env K=V --desc ...`

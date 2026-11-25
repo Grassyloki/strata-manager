@@ -676,6 +676,11 @@ def default_registry() -> dict:
                         "extends": "prod",
                         "set_args": {"--experts": "6"},
                     },
+                    "prod-1m": {
+                        "desc": "prod with the full native 1M context (1,048,576; YaRN 64K x16)",
+                        "extends": "prod",
+                        "set_args": {"--max-context": "1048576"},
+                    },
                 },
             },
             "glm": {
@@ -701,6 +706,12 @@ def default_registry() -> dict:
                         "desc": "maya-m + MAYA_GLM_ROUTE_AFFINITY=0.2: 48-52 tok/s but LOSSY (answers change)",
                         "extends": "maya-m",
                         "env": {"MAYA_GLM_ROUTE_AFFINITY": "0.2"},
+                    },
+                    "maya-m-1m": {
+                        "desc": "maya-m with the full native 1M context (1,048,576; KV streamed from host RAM "
+                                "past the resident cells)",
+                        "extends": "maya-m",
+                        "set_args": {"--max-context": "1048576"},
                     },
                 },
             },
