@@ -169,8 +169,9 @@ models will mostly wait. Pin the model they share, or group them by time.
 ## Requests at once (parallel)
 
 The router never queues requests for the loaded model; the engine behind it
-decides how many it runs at once. Every model runs **2 at once** by default
-(`router.parallel` in the registry); a model's own `"parallel"` wins over
+decides how many it runs at once. Every model runs **4 at once** by default
+since 2026-11-25 (2 before; `router.parallel` in the registry, see "4 at once
+and KV streaming" below); a model's own `"parallel"` wins over
 that, and a profile's over both (1..8; 1 = one at a time, the rest wait their
 turn).
 
@@ -207,13 +208,51 @@ MiB the driver may page VRAM out). The Flash-Next profiles therefore keep
 `--vram-reserve-mib` 1536 (64K/128K) and 2048 (256K) back: ~1 GB stays free
 with both slots in use.
 
+### 4 at once and KV streaming (2026-11-25)
+
+A slot's VRAM is **static**: the engine carves every slot at start, sized for
+the whole `--max-context`, busy or not. The engine's dynamic option,
+`--kv-grow` (KV takes VRAM only as the context grows), needs a single GPU, so
+it is off the table with Flash-Next's `--peer-device`. **KV streaming** is the
+way out: only the attention's last 32K cells per slot stay in VRAM and the rest
+lives in pinned RAM. At 256K a slot then takes 0.95 GiB instead of 3.65 GiB
+(plus 3.1 GiB of pinned RAM each).
+
+It is an engine default now: an engine entry's `"default_args"` go into every
+run config of that engine whose base config does not set the flag, so every
+existing and new profile gets them. A profile can still change the value or
+drop it (`--arg=--kv-resident=none`).
+
+| Engine | `default_args` | Note |
+|---|---|---|
+| strata-0220 (Flash-Next) | `--kv-resident 32768` | a context of 32K or less is not streamed |
+| maya (GLM) | `--kv-streaming on` | already in both base configs |
+| strata-dsv41 (DeepSeek) | none | the engine has no such flag; its KV is small (0.12 GB per extra conversation at 128K, 0.97 GB at 1M) |
+
+Flash-Next 256K, measured 2026-11-25 (400-token answers, median of 2;
+combined tok/s / each stream / first token):
+
+| | 2 at once (old) | 3 at once | 4 at once | 4 at once + KV streaming |
+|---|---|---|---|---|
+| slot VRAM / expert cache | 7.3 GiB / ~4266 | 11.0 GiB / 2980 | 14.6 GiB / 1691 | **3.8 GiB / 6318** |
+| decode alone, code/chat/agent | 119 / 95 / 127 | 113 / 94 / 120 | 107 / 89 / 109 | 124 / 95 / 122 |
+| 32K prompt: prefill / decode after | 1587 / 79 | 1904 / 73 | **918** / 73 | 1591 / 77 |
+| ~98K prompt: prefill / decode after | 2026 / 107 | | | 1798 / 111 |
+| 3 clients | 99 / 62 / 0.9 s (max 7.5 s) | 113 / 47 / 0.9 s | | 110 / 44 / 0.9 s (max 1.4 s) |
+| 4 clients | 101 / 58 / 4.2 s (max 8.7 s) | 114 / 45 / 1.1 s (max 9 s) | 115 / 33 / 1.2 s | 119 / 33 / 1.1 s (max 1.9 s) |
+
+Without streaming, 4 slots starve the expert cache (hit rate 36-72% instead
+of 94-97%), which costs every request; with it a lone request is as fast as
+before and the third and fourth clients start in ~1-2 s instead of ~8 s. The
+one measured cost is prefill past 32K (~11% at 98K, one run).
+
 ```
 python strata_manager.py parallel                     # each model: at once, where it comes from, how it is passed
 python strata_manager.py parallel glm 1               # GLM one at a time again
 python strata_manager.py parallel deepseek 4 --now    # 4, and restart the loaded model right away
 python strata_manager.py parallel flashnext-256k 1 --profile best
 python strata_manager.py parallel deepseek default    # follow router.parallel again
-python strata_manager.py parallel --default 2
+python strata_manager.py parallel --default 4
 python strata_manager.py benchmark deepseek --no-decode --concurrency 1 --concurrency 2
 ```
 
@@ -280,7 +319,7 @@ edits no longer change production:
 | glm | maya-l | `configs/glm/maya-l.json` | Maya-L + `PCIE_SHARE=0` |
 | glm | maya-m-fast | maya-m + `MAYA_GLM_ROUTE_AFFINITY=0.2` | ~50 tok/s, **lossy** |
 | glm | maya-m-1m | maya-m + `--max-context 1048576` | the full native 1M context (see "1M context"): decode ~3% slower, 1M prompt ≈ 25 min |
-| flashnext | **best** | `configs/flashnext/ud-q4_k_xl.json` (= `flashnext-best.json`) | UD-Q4_K_XL + DFlash2, GPU1 peer tier, kv int8, 64K ctx |
+| flashnext | **best** | `configs/flashnext/ud-q4_k_xl.json` (= `flashnext-best.json`) | UD-Q4_K_XL + DFlash2, GPU1 peer tier, kv int8, 64K ctx; KV streaming from the engine default |
 
 `profiles MODEL --add NAME [--extends P | --config FILE] --arg=--flag=value --env K=V --desc ...`
 adds one from the CLI, `--default` changes the default, and `--edit` opens

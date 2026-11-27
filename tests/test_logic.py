@@ -85,6 +85,35 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaises(sr.RegistryError):
             sr.profile_chain(m, "b")
 
+    def test_engine_default_args(self):
+        cfgp = os.path.join(_TMP, "base-da.json")
+        with open(cfgp, "w") as f:
+            json.dump({"exe": "/bin/true", "args": ["--y", "1"]}, f)
+        cfgk = os.path.join(_TMP, "base-da-kv.json")
+        with open(cfgk, "w") as f:
+            json.dump({"exe": "/bin/true", "args": ["--kv-resident", "65536"]}, f)
+        reg = {"router": {}, "engines": {"s": {"python": "p", "server": "s", "engine_arg": "e",
+                                               "default_args": {"--kv-resident": "32768"}}},
+               "models": {"s": {"engine": "s", "port": 2100, "backend_port": 2101, "default_profile": "a",
+                                "profiles": {"a": {"config": cfgp},
+                                             "new": {"extends": "a", "set_args": {"--z": "2"}},
+                                             "off": {"extends": "a", "set_args": {"--kv-resident": None}},
+                                             "big": {"extends": "a", "set_args": {"--kv-resident": "49152"}},
+                                             "own": {"config": cfgk}}}}}
+        sr.validate(reg)
+        m = reg["models"]["s"]
+        args = lambda p: sr.build_run_config("s", m, p, reg=reg)["args"]
+        self.assertEqual(sr.get_arg(args("a"), "--kv-resident"), "32768", "engine default added")
+        self.assertEqual(sr.get_arg(args("new"), "--kv-resident"), "32768", "new profiles inherit it")
+        self.assertIsNone(sr.get_arg(args("off"), "--kv-resident"), "a profile can remove it")
+        self.assertEqual(sr.get_arg(args("big"), "--kv-resident"), "49152", "a profile's value wins")
+        self.assertEqual(args("own"), ["--kv-resident", "65536"], "a base config's own value wins")
+        self.assertIsNone(sr.get_arg(sr.build_run_config("s", m, "a")["args"], "--kv-resident"),
+                          "no registry: untouched")
+        reg["engines"]["s"]["default_args"] = ["--kv-resident"]
+        with self.assertRaises(sr.RegistryError):
+            sr.validate(reg)
+
     def test_parallel(self):
         cfgp = os.path.join(_TMP, "base-par.json")
         with open(cfgp, "w") as f:
@@ -93,24 +122,24 @@ class RegistryTests(unittest.TestCase):
                                          "m": {"python": "p", "server": "s", "engine_arg": "e", "api": "maya",
                                                "parallel_arg": "--parallel"}},
                "models": {k: {"engine": e, "port": pt, "backend_port": pt + 1, "default_profile": "a",
-                              "profiles": {"a": {"config": cfgp}, "b": {"extends": "a", "parallel": 4},
+                              "profiles": {"a": {"config": cfgp}, "b": {"extends": "a", "parallel": 5},
                                            "one": {"extends": "a", "parallel": 1}}}
                           for k, e, pt in (("s", "s", 2000), ("m", "m", 2010))}}
         sr.validate(reg)
-        self.assertEqual(sr.parallel_for(reg, "s", "a"), 2, "the default is 2")
+        self.assertEqual(sr.parallel_for(reg, "s", "a"), 4, "the default is 4")
         self.assertEqual(sr.parallel_source(reg, "s", "a"), "default")
-        self.assertEqual(sr.build_run_config("s", reg["models"]["s"], "a", reg=reg)["parallel"], 2)
+        self.assertEqual(sr.build_run_config("s", reg["models"]["s"], "a", reg=reg)["parallel"], 4)
         self.assertEqual(sr.build_run_config("m", reg["models"]["m"], "a", reg=reg)["args"],
-                         ["--y", "1", "--parallel", "2"])
+                         ["--y", "1", "--parallel", "4"])
         self.assertNotIn("parallel", sr.build_run_config("m", reg["models"]["m"], "a", reg=reg))
-        self.assertEqual(sr.parallel_for(reg, "s", "b"), 4)
+        self.assertEqual(sr.parallel_for(reg, "s", "b"), 5)
         self.assertEqual(sr.parallel_source(reg, "s", "b"), "profile")
         one = sr.build_run_config("s", reg["models"]["s"], "one", reg=reg)
         self.assertNotIn("parallel", one, "1 = the engine's own one-at-a-time")
         self.assertEqual(sr.build_run_config("m", reg["models"]["m"], "one", reg=reg)["args"], ["--y", "1"])
         reg["models"]["s"]["parallel"] = 3
         self.assertEqual((sr.parallel_for(reg, "s", "a"), sr.parallel_source(reg, "s", "a")), (3, "model"))
-        self.assertEqual(sr.parallel_for(reg, "s", "b"), 4, "a profile's wins over the model's")
+        self.assertEqual(sr.parallel_for(reg, "s", "b"), 5, "a profile's wins over the model's")
         reg["router"]["parallel"] = 1
         self.assertEqual(sr.parallel_for(reg, "m", "a"), 1)
         self.assertNotIn("parallel", sr.build_run_config("s", reg["models"]["s"], "a"), "no registry: untouched")
@@ -359,12 +388,12 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.chat(self.ports["a"])[0], 200)
         self.assertEqual(self.chat(self.ports["b"])[0], 200)
         with open(sr.run_config_path("a")) as f:
-            self.assertEqual(json.load(f).get("parallel"), 2, "Strata frontends read the run config's parallel")
+            self.assertEqual(json.load(f).get("parallel"), 4, "Strata frontends read the run config's parallel")
         with open(sr.run_config_path("b")) as f:
-            self.assertEqual(sr.get_arg(json.load(f)["args"], "--parallel"), "2", "Maya gets the engine flag")
+            self.assertEqual(sr.get_arg(json.load(f)["args"], "--parallel"), "4", "Maya gets the engine flag")
         ms = self.status()["models"]
-        self.assertEqual((ms["a"]["parallel"], ms["b"]["parallel"]), (2, 2))
-        self.assertEqual(ms["b"]["parallel_running"], 2)
+        self.assertEqual((ms["a"]["parallel"], ms["b"]["parallel"]), (4, 4))
+        self.assertEqual(ms["b"]["parallel_running"], 4)
 
 
 if __name__ == "__main__":

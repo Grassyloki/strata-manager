@@ -16,10 +16,17 @@ Three kinds of things live in the registry (`models.json`):
             engine environment, extra frontend flags. A profile may `extends`
             another, so "full quality" is "prod with --experts 6".
 
-Requests at once ("parallel", 1..8): router.parallel (default 2) for every
+Requests at once ("parallel", 1..8): router.parallel (default 4) for every
 model, a model's own "parallel" over that, a profile's over both. The Strata
 servers take it as the run config's "parallel"; an engine with
 "parallel_arg" (Maya) gets that engine flag instead.
+
+Engine defaults: an engine's "default_args" ({"--flag": value}) go into every
+run config of that engine whose base config does not set the flag already, so
+new profiles get them too; a profile's set_args still win (value null removes
+the flag again). Used for KV streaming: Strata v0.2.20 "--kv-resident 32768"
+(only the attention's 32K window per slot in VRAM, the rest in pinned RAM),
+Maya "--kv-streaming on". strata-dsv41 has no such flag (its KV is tiny).
 
 At launch the router materialises the chosen profile into
 `run/<model>.json`: the base config with the edits applied, the engine log
@@ -121,7 +128,7 @@ ROUTER_DEFAULTS = {
     "default_model": "",          # router port: the model for a request that names none
     "require_api_key": True,      # every API request needs a client key from api_keys.json (Bearer or x-api-key)
     "allowed_hosts": [],          # without a key: extra DNS names clients use (the DNS-rebinding check)
-    "parallel": 2,                # requests each model's engine runs at once (1 = one at a time); a model's or a
+    "parallel": 4,                # requests each model's engine runs at once (1 = one at a time); a model's or a
                                   # profile's own "parallel" wins
 }
 
@@ -190,6 +197,8 @@ def validate(reg: dict) -> None:
         for need in ("python", "server", "engine_arg"):
             if not e.get(need):
                 raise RegistryError(f"engine {key!r}: {need!r} is missing")
+        if not isinstance(e.get("default_args", {}), dict):
+            raise RegistryError(f'engine {key!r}: default_args must be an object like {{"--flag": "value"}}')
         if e.get("api", "strata") not in API_KINDS:
             raise RegistryError(f"engine {key!r}: api must be one of {', '.join(API_KINDS)}")
     for key, m in models.items():
@@ -338,7 +347,7 @@ def effective_profile(m: dict, name: str) -> dict:
 
 def parallel_for(reg: dict, key: str, profile: str) -> int:
     """How many requests the model's engine runs at once under this profile: the profile's, else the
-    model's, else router.parallel (default 2)."""
+    model's, else router.parallel (default 4)."""
     m = reg["models"][key]
     for v in (effective_profile(m, profile)["parallel"], m.get("parallel"), router_settings(reg)["parallel"]):
         if isinstance(v, int) and not isinstance(v, bool):
@@ -488,6 +497,10 @@ def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: s
     except (OSError, json.JSONDecodeError) as e:
         raise RegistryError(f"{key}/{profile}: base config {base_path}: {e}")
     args = list(cfg.get("args") or [])
+    if reg is not None:
+        for flag, val in (reg["engines"][m["engine"]].get("default_args") or {}).items():
+            if get_arg(args, flag) is None:
+                args = set_arg(args, flag, val)
     for flag, val in eff["set_args"].items():
         args = set_arg(args, flag, val)
     cfg["args"] = args
@@ -612,7 +625,7 @@ def save_groups(doc: dict) -> None:
 # =============================================================================
 DSV41_SRC = "/mnt/stor1/strata/src-dsv41"
 FLASHNEXT_TERMINAL = "/mnt/stor1/flashnext-lab/engines/strata-v0220/terminal"
-MAYA_ROOT = "/mnt/stor1/dsv41-lab/engines/project-maya"
+MAYA_ROOT = "/mnt/stor1/glm53-lab/engines/maya-1181"  # v1.1.81 since 2026-11-25 (was dsv41-lab/engines/project-maya, v1.1.76)
 
 # base config source -> file under configs/ (copied once by `init`)
 DEFAULT_CONFIG_SOURCES = {
@@ -626,7 +639,7 @@ DEFAULT_CONFIG_SOURCES = {
 def default_registry() -> dict:
     return {
         "router": {"port": 10100, "host": "0.0.0.0", "default_model": "deepseek",
-                   "allowed_hosts": ["aibox.example.lan"], "parallel": 2},
+                   "allowed_hosts": ["aibox.example.lan"], "parallel": 4},
         "engines": {
             "strata-dsv41": {
                 "desc": "strata-dsv41 0.1.59.1 (tag v0.2.13.1, sm_70 build) behind its own serve.server",
@@ -644,6 +657,7 @@ def default_registry() -> dict:
                 "cwd": FLASHNEXT_TERMINAL,
                 "engine_arg": "strata",
                 "api": "strata",
+                "default_args": {"--kv-resident": "32768"},   # KV streaming: slots take ~1 GiB, not 3.65 (256K)
             },
             "maya": {
                 "desc": "Project Maya (maya binary, built 2026-11-24) + its serve/server.py",
@@ -653,6 +667,7 @@ def default_registry() -> dict:
                 "engine_arg": "maya",
                 "api": "maya",
                 "parallel_arg": "--parallel",   # Maya's server passes the engine's own flag through
+                "default_args": {"--kv-streaming": "on"},
             },
         },
         "models": {
