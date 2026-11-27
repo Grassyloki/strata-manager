@@ -589,8 +589,11 @@ Environment=HOME={sr.RUN_HOME} PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/python3 {INSTALL_DIR}/strata_router.py --boot
 Restart=on-failure
 RestartSec=10
-# The frontends and engines run in this unit's cgroup: stopping it stops them all.
-KillMode=control-group
+# The frontends and engines run in this unit's cgroup. Only the router gets SIGTERM: it stops each
+# frontend in order (which stops its engine); whatever is left at TimeoutStopSec gets SIGKILL.
+# control-group would SIGTERM every process at once: frontends see a second stop signal
+# (KeyboardInterrupt tracebacks) and engines die mid-request before their frontend stops them.
+KillMode=mixed
 TimeoutStopSec=120
 LimitMEMLOCK=infinity
 LimitNOFILE=1048576

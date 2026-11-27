@@ -1247,6 +1247,13 @@ class ProxyServer(http.server.ThreadingHTTPServer):
         self.backend = backend
         super().__init__(addr, Handler)
 
+    def handle_error(self, request, client_address) -> None:
+        # A client that drops a keep-alive socket (RST) or goes away mid-reply is routine; the
+        # default prints a full traceback for each one into the journal.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 STATUS_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Strata router</title>
 <meta http-equiv="refresh" content="5"><style>
