@@ -43,6 +43,7 @@ from typing import NoReturn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import strata_registry as sr  # noqa: E402
+import strata_engines as se  # noqa: E402
 import tui_lib as tui  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -69,6 +70,12 @@ BENCH_RUNS, BENCH_WARMUP, BENCH_MAX_TOKENS, BENCH_WINDOW = 2, 1, 400, 5.0
 STEADY_MIN_TOKENS, STEADY_MIN_SPAN = 16, 0.25
 
 _C_GREEN, _C_YELLOW, _C_DIM, _C_CYAN, _C_RED = tui.C_GREEN, tui.C_YELLOW, tui.C_DIM, tui.C_CYAN, tui.C_RED
+_ANSI = {_C_GREEN: "32", _C_YELLOW: "33;1", _C_DIM: "2", _C_CYAN: "36", _C_RED: "31;1"}
+
+
+def _c(text: str, col: int) -> str:
+    """Text in a TUI colour on a terminal, plain otherwise."""
+    return f"\033[{_ANSI[col]}m{text}\033[0m" if col in _ANSI and sys.stdout.isatty() else text
 
 
 # =============================================================================
@@ -821,6 +828,17 @@ def _model_line(k: str, m: dict) -> str:
     return "  ".join(bits)
 
 
+def _engine_update_line() -> str:
+    try:
+        reg = sr.load_registry()
+        se.check(reg)                      # GitHub at most every 6 h
+        ups = se.pending(reg)
+    except (sr.RegistryError, se.EngineError, OSError):
+        return ""
+    return ("Engine updates: " + "; ".join(f"{u['engine']} {u['running']} -> {u['latest']}" for u in ups)
+            + "  (`engines`)") if ups else ""
+
+
 def cmd_status(args):
     st = _status()
     reg = _reg()
@@ -859,6 +877,9 @@ def cmd_status(args):
     if stale:
         print(f"\n  note: the installed router is older than this checkout ({', '.join(stale)}): "
               "`strata_manager.py router install`")
+    ups = _engine_update_line()
+    if ups:
+        print(f"\n  {_c(ups, _C_YELLOW)}")
 
 
 def cmd_list(args):
@@ -2006,6 +2027,143 @@ def cmd_update(args):
     cmd_router(argparse.Namespace(action="install", lines=0, follow=False))
 
 
+# =============================================================================
+# ENGINES (versions upstream, staged updates)
+# =============================================================================
+_ENGINE_STATE = {"current": ("up to date", _C_GREEN), "update": ("UPDATE", _C_YELLOW), "held": ("held", _C_DIM),
+                 "unknown": ("unknown", _C_DIM), "untracked": ("no source", _C_DIM)}
+
+
+def _engine_rows(refresh: bool = False) -> list[dict]:
+    reg = _reg()
+    try:
+        cache = se.check(reg, refresh=refresh)
+    except OSError:
+        cache = None
+    return se.report(reg, cache)
+
+
+def _engines_table(rows: list[dict]) -> None:
+    print(f"  {'engine':<16} {'running':<12} {'latest':<12} {'state':<11} models")
+    for r in rows:
+        label, col = _ENGINE_STATE[r["state"]]
+        used = ", ".join(r["used_by"]) or "(unused)"
+        print(f"  {r['engine']:<16} {r['running'] or '-':<12} {r['latest'] or '-':<12} "
+              f"{_c(f'{label:<11}', col) if col else f'{label:<11}'} {used}"
+              + (" [local patches]" if r["dirty"] else ""))
+        if r["note"]:
+            print(f"  {'':<16} {_c(r['note'], _C_DIM)}")
+
+
+def _after_engine_change(models: list[str], restart: bool) -> None:
+    st = _status(timeout=3)
+    if st is None:
+        print("  the router is not running: it uses the new setup when it starts")
+        return
+    notes = _ctl("reload").get("notes") or []
+    print("  router reloaded the registry" + "".join(f"\n  - {n}" for n in notes))
+    loaded = [m for m in models if st["models"].get(m, {}).get("state") in ("loaded", "loading")]
+    for m in loaded:
+        if restart:
+            _ctl("restart", model=m)
+            print(f"  {m}: restarted on the new engine")
+        else:
+            print(f"  {m} is loaded and keeps the old engine until it restarts (`restart {m}`, or --restart)")
+
+
+def cmd_engines(args):
+    """What each engine runs vs its GitHub upstream; stage, promote and roll back engine updates."""
+    act = args.action or "list"
+    if act in ("list", "check"):
+        rows = _engine_rows(refresh=(act == "check" or args.refresh))
+        _engines_table(rows)
+        cache = sr.read_json(se.CACHE_FILE, {}) or {}
+        when = max((c.get("checked", 0) for c in cache.values()), default=0)
+        print(f"\n  checked {_ago(when)} (`engines check` asks GitHub now)")
+        if any(r["state"] == "update" and r["used_by"] for r in rows):
+            print("  update: `engines stage ENGINE` builds it beside the running one; nothing changes until "
+                  "`engines promote`")
+        return
+    reg = _reg()
+    try:
+        if act == "stage":
+            if not args.names:
+                _die("engines stage ENGINE [--to TAG]")
+            se.stage(reg, args.names[0], to=args.to or "", force=args.force)
+            _chown_run_user(sr.REGISTRY_FILE)
+        elif act == "promote":
+            if len(args.names) != 2:
+                _die("engines promote OLD NEW [--models a,b] [--restart]")
+            models = [m.strip() for m in (args.models or "").split(",") if m.strip()] or None
+            moved = se.promote(reg, args.names[0], args.names[1], models=models, force=args.force)
+            _chown_run_user(sr.REGISTRY_FILE)
+            _chown_run_user(sr.CONFIG_DIR)
+            _after_engine_change(moved, args.restart)
+            print("  check it: `strata_manager.py test MODEL` / `benchmark MODEL`; undo: `engines rollback MODEL`")
+        elif act == "rollback":
+            names = args.names or [m for m, md in reg["models"].items() if md.get(se.PREV_KEY)]
+            if not names:
+                _die("no promoted model to roll back")
+            done = se.rollback(reg, [_model_key(reg, n) for n in names])
+            _chown_run_user(sr.REGISTRY_FILE)
+            _after_engine_change(done, args.restart)
+    except (se.EngineError, sr.RegistryError, OSError) as e:
+        _die(str(e))
+
+
+def _tui_act_engines(stdscr):
+    import curses
+    tui.shell_out(stdscr, [sys.executable, os.path.abspath(__file__), "engines", "check"], pause_after=False)
+    while True:
+        rows = _engine_rows()
+        items = []
+        for r in rows:
+            label, col = _ENGINE_STATE[r["state"]]
+            txt = (f"{r['engine']:<16} {r['running'] or '-':<11} -> {r['latest'] or '-':<11} {label:<10} "
+                   f"{', '.join(r['used_by']) or '(unused)'}")
+            items.append((txt, curses.color_pair(col) | (curses.A_BOLD if r["state"] == "update" else 0)))
+        promoted = [m for m, md in _reg()["models"].items() if md.get(se.PREV_KEY)]
+        items.append((f"Roll back a promotion ({len(promoted)} promoted model(s))", curses.A_DIM if not promoted else 0))
+        i = tui.select(stdscr, "Engines: running version vs GitHub (Enter on an engine to update it)", items)
+        if i < 0:
+            return
+        if i == len(rows):
+            if not promoted:
+                continue
+            j = tui.select(stdscr, "Roll back which model?", [(m, 0) for m in promoted])
+            if j >= 0 and tui.confirm(stdscr, f"Put {promoted[j]} back on its previous engine?", default=True):
+                tui.shell_out(stdscr, [sys.executable, os.path.abspath(__file__), "engines", "rollback",
+                                       promoted[j]])
+            continue
+        r = rows[i]
+        staged = [k for k, e in _reg()["engines"].items() if (e.get("staged") or {}).get("from") == r["engine"]]
+        acts = []
+        if r["state"] in ("update", "held"):
+            acts.append((f"Stage {r['latest']} beside {r['running']} (download, build; nothing serves it yet)",
+                         "stage"))
+        for k in staged:
+            acts.append((f"Promote: move {', '.join(r['used_by']) or 'its models'} to {k}", f"promote:{k}"))
+        if not acts:
+            tui.pause(stdscr, f"{r['engine']}: {_ENGINE_STATE[r['state']][0]}"
+                      + (f" ({r['note']})" if r["note"] else "") + ". Press Enter ...")
+            continue
+        j = tui.select(stdscr, f"{r['engine']}: {r['running']} -> {r['latest']}", [(a, 0) for a, _ in acts])
+        if j < 0:
+            continue
+        what = acts[j][1]
+        if what == "stage":
+            argv = ["engines", "stage", r["engine"]] + (["--force"] if r["state"] == "held" else [])
+            if r["state"] == "held" and not tui.confirm(stdscr, f"{r['engine']} is held ({r['note']}). Stage anyway?",
+                                                        default=False):
+                continue
+        else:
+            if not tui.confirm(stdscr, f"Move {', '.join(r['used_by'])} to {what[8:]}? A loaded model is restarted "
+                                       "(it reloads on the new engine).", default=False):
+                continue
+            argv = ["engines", "promote", r["engine"], what[8:], "--restart"]
+        tui.shell_out(stdscr, [sys.executable, os.path.abspath(__file__), *argv])
+
+
 def _lan_ip() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -2403,6 +2561,14 @@ def _tui_header(refresh_ms: int) -> list:
                          f"{r['hold']['reason']}", curses.A_BOLD | curses.color_pair(_C_YELLOW)))
         line.append((f"     ⏱ {ts} · refresh {refresh_ms // 1000}s", dim))
         hdr.append(line)
+        try:
+            ups = se.pending(sr.load_registry())
+        except (sr.RegistryError, OSError):
+            ups = []
+        if ups:
+            hdr.append([("  ⬆ engine update: ", curses.A_BOLD | curses.color_pair(_C_YELLOW)),
+                        ("; ".join(f"{u['engine']} {u['running']} -> {u['latest']}" for u in ups), 0),
+                        ("  (Engines menu)", dim)])
         active = {k: m for k, m in st["models"].items() if _tui_is_active(k, m, r)}
         if not active:
             hdr.append([("  ○ ", dim), ("no model loaded", dim)])
@@ -2494,11 +2660,18 @@ def _tui_main(stdscr):
         ("API keys", _tui_act_apikeys),
         ("API tester", _tui_act_api_tester),
         ("Router service", _tui_act_router),
+        ("Engines: versions and updates", _tui_act_engines),
         ("Environment check", lambda s: tui.run_cmd(s, cmd_doctor, None)),
         ("Quit", None),
     ]
     refresh_ms = 3000
     last = 0
+    try:                                   # the engine-update flag: ask GitHub (at most every 6 h) off-thread
+        import threading
+        reg0 = sr.load_registry()
+        threading.Thread(target=lambda: se.check(reg0), daemon=True).start()
+    except (sr.RegistryError, OSError):
+        pass
     while True:
         items = [(label, 0) for label, _ in menu]
         items[-1] = ("Quit", curses.A_DIM)
@@ -2662,6 +2835,16 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.add_argument("--install", action="store_true", help="then `router install` if the router code changed")
     s.add_argument("--no-test", action="store_true", help="skip the test suite")
     s.set_defaults(fn=cmd_update)
+    s = sub.add_parser("engines", help="engine versions vs GitHub: list | check | stage ENGINE | promote OLD NEW | "
+                                       "rollback [MODEL...]")
+    s.add_argument("action", nargs="?", default="list", choices=("list", "check", "stage", "promote", "rollback"))
+    s.add_argument("names", nargs="*")
+    s.add_argument("--to", metavar="TAG", help="stage: this release instead of the latest")
+    s.add_argument("--models", metavar="A,B", help="promote: only these models")
+    s.add_argument("--force", action="store_true", help="stage a held/older version; promote despite missing files")
+    s.add_argument("--restart", action="store_true", help="promote/rollback: restart a loaded model now")
+    s.add_argument("--refresh", action="store_true", help="list: ask GitHub now")
+    s.set_defaults(fn=cmd_engines)
     s = sub.add_parser("doctor", help="check the install end to end")
     s.set_defaults(fn=cmd_doctor)
     s = sub.add_parser("apikey", help="the clients' API keys: list | show NAME | new NAME | rename NAME NEW | revoke NAME")

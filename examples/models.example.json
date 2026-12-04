@@ -21,7 +21,12 @@
    "api": "strata",
    "extra_args": [
     "--offline"
-   ]
+   ],
+   "source": {
+    "repo": "Niko1221/Strata",
+    "dir": "strata-dsv41-{nodots}",
+    "hold": "a from-source sm_70 build: rebuild and A/B in a lab before moving DeepSeek"
+   }
   },
   "maya": {
    "desc": "Project Maya (maya binary) + its serve/server.py",
@@ -35,6 +40,31 @@
    "parallel_arg": "--parallel",
    "default_args": {
     "--kv-streaming": "on"
+   },
+   "source": {
+    "repo": "mw00/project-maya",
+    "dir": "maya-{nodots}",
+    "carry_patches": true,
+    "build": [
+     [
+      "cmake",
+      "-S",
+      ".",
+      "-B",
+      "build",
+      "-G",
+      "Ninja",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DCMAKE_CUDA_ARCHITECTURES=70"
+     ],
+     [
+      "cmake",
+      "--build",
+      "build",
+      "--target",
+      "maya"
+     ]
+    ]
    }
   },
   "strata-0222": {
@@ -50,6 +80,17 @@
     "--kv-resident": "32768",
     "--conversation-cache-mib": "65536",
     "--conversation-cache-slots": "16"
+   },
+   "source": {
+    "repo": "Niko1221/Strata",
+    "dir": "strata-v{nodots}",
+    "assets": [
+     {
+      "pattern": "strata-engine-*-linux-x86_64-cuda-cuda12.tar.gz",
+      "dir": "strata-{nodots}-bin"
+     }
+    ],
+    "venv": "terminal/requirements.txt"
    }
   }
  },

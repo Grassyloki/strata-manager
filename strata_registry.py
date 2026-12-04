@@ -49,7 +49,7 @@ import socket
 import tempfile
 import time
 
-VERSION = "1.1.0"          # strata_manager.py and strata_router.py report this; tag releases v<VERSION>
+VERSION = "1.2.0"          # strata_manager.py and strata_router.py report this; tag releases v<VERSION>
 
 # =============================================================================
 # SETTINGS (environment, then local.env beside this file)

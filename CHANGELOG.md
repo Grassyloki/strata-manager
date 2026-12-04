@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.0 (2026-12-03)
+
+- **Engine versions and updates** (`engines`, TUI "Engines: versions and
+  updates"): each engine's checkout tag vs its GitHub upstream's latest
+  release, flagged in `status` and the TUI header. `engines stage` builds a
+  new version beside the running one (git worktree at the tag, local patches
+  carried over, sha256-checked release files, builds as the service account,
+  a new venv only when requirements change) as a new engine entry;
+  `engines promote` moves models to it (path-checked copies of their base
+  configs, registry backup, router reload, `--restart`); `engines rollback`
+  undoes it.
+- Engines opt in with a `source` block (see README); a `hold` keeps one
+  pinned but listed.
+
 ## 1.1.0 (2026-12-03)
 
 First public release.

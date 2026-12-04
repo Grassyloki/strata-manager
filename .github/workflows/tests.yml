@@ -19,7 +19,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Syntax
-        run: python -m py_compile strata_manager.py strata_router.py strata_registry.py tui_lib.py && bash -n api_tester.sh
+        run: python -m py_compile strata_manager.py strata_router.py strata_registry.py strata_engines.py tui_lib.py && bash -n api_tester.sh
       - name: Example registry validates
         run: python -c "import strata_registry as sr; sr.default_registry()"
       - name: Unit and router tests (no GPU needed)

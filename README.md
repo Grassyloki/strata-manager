@@ -21,6 +21,9 @@ box is in the code: models, engines and ports live in a registry file.
 - Requests at once per model / profile, groups of served models, a boot group
 - Token history, streaming test, benchmark (decode, prefill, long context, concurrency), doctor
 - `update`: pull, test and install a new version of this code safely
+- **Engine updates:** flags when an engine's GitHub upstream has a newer release
+  (status, TUI header), then stages it beside the running one, promotes models
+  to it and rolls them back, all reversible
 - Python standard library only; no dependencies
 
 | File | What it is |
@@ -28,6 +31,7 @@ box is in the code: models, engines and ports live in a registry file.
 | `strata_router.py` | The service (user `strata`). Owns the public ports, starts frontends, decides which model holds the GPUs, proxies (streaming included), unloads on idle, banks token counts. |
 | `strata_manager.py` | The CLI + TUI (root). Installs and updates the service, switches models and profiles, pins, holds, groups, API keys, test, benchmark, logs, doctor. |
 | `strata_registry.py` | The registry both share: engines, models, profiles, and how a profile becomes a run config. |
+| `strata_engines.py` | Engine versions vs GitHub; stage / promote / roll back engine updates (manager only). |
 | `tui_lib.py` | Curses widgets. |
 | `api_tester.sh` | A whiptail API tester, seeded with the router's ports and a key. |
 | `examples/` | `models.example.json` (a full registry) and a base run config to start from. |
@@ -95,6 +99,64 @@ touches them.
 3. Commit, tag and push: `git tag -s v1.2.0 -m v1.2.0 && git push --follow-tags`.
    Signed tags let boxes run `update --verify`.
 
+## Engine versions and updates
+
+Each engine with a `source` block in the registry is compared with its GitHub
+upstream: the tag its checkout is at vs the latest release (asked at most
+every 6 hours, cached in `engine_versions.json`). An engine that serves a
+model and is behind is flagged in `status` and in the TUI header
+(`⬆ engine update`); the TUI's **Engines: versions and updates** screen lists
+them all and runs the steps below.
+
+```
+python strata_manager.py engines                  # running vs latest, per engine, with the models on it
+python strata_manager.py engines check            # ask GitHub now
+python strata_manager.py engines stage maya       # build the latest beside the running one (or --to v1.1.93)
+python strata_manager.py engines promote maya maya-1193 [--models glm] [--restart]
+python strata_manager.py test glm ; python strata_manager.py benchmark glm
+python strata_manager.py engines rollback glm     # back to what it ran before (every promoted model if none named)
+```
+
+An update never changes a running engine in place:
+
+1. **stage** makes a git worktree of the engine's checkout at the new tag in a
+   new folder beside it (`dir`, e.g. `maya-{nodots}` -> `maya-1193`), re-applies
+   the old checkout's uncommitted local patches (stops if they do not apply),
+   downloads the release's prebuilt files (`assets`), checks them against the
+   release's `SHA256SUMS` and unpacks them safely (no links, nothing outside
+   the folder), makes a new venv only if the requirements file changed, and
+   runs the `build` steps as the service account at low CPU/IO priority. The
+   result is root-owned and read-only to the service account, and is
+   registered as a **new engine entry** (`maya-1193`): no model uses it yet.
+2. **promote** moves models to it. Their base configs are copied with the old
+   folders swapped for the new ones (`ud-q4_k_xl-0222.json` ->
+   `ud-q4_k_xl-0225.json`); every path the new configs and engine use must
+   exist, or nothing changes. The registry is backed up, the router reloads it,
+   and a loaded model restarts on it with `--restart` (else on its next start).
+   Each model remembers what it ran before.
+3. **rollback** puts models back on that. Old engine folders and configs are
+   never deleted.
+
+The `source` block:
+
+```json
+"source": {
+  "repo": "Niko1221/Strata",
+  "dir": "strata-v{nodots}",
+  "assets": [{"pattern": "strata-engine-*-linux-x86_64-cuda-cuda12.tar.gz", "dir": "strata-{nodots}-bin"}],
+  "venv": "terminal/requirements.txt",
+  "build": [["cmake", "-S", ".", "-B", "build", "-G", "Ninja"], ["cmake", "--build", "build", "--target", "maya"]],
+  "carry_patches": true,
+  "hold": "why this one waits for a lab A/B"
+}
+```
+
+`checkout` defaults to the git top folder of the engine's `cwd`; `{tag}`,
+`{ver}` and `{nodots}` stand for `v0.2.22`, `0.2.22` and `0222`. A held
+engine is listed as `held` and staged only with `--force`. Unauthenticated
+GitHub API calls are limited to 60 an hour; `STRATA_MGR_GITHUB_TOKEN` in
+`local.env` raises that.
+
 ## Security model
 
 - **Every public port needs an API key** (`router.require_api_key`, on by
@@ -117,6 +179,10 @@ touches them.
   `ProtectControlGroups`, `RestrictRealtime`, `RestrictSUIDSGID`,
   `LockPersonality`. It leaves out what would break CUDA
   (`NoNewPrivileges`, device policies, `ProtectClock`).
+- Engine updates check prebuilt downloads against the release's
+  `SHA256SUMS` (refusing a release without one), unpack them without links or
+  escaping paths, run builds as the service account, and leave the result
+  root-owned and read-only to it.
 - There is no TLS: put the router behind a TLS reverse proxy or a VPN when
   clients reach it over an untrusted network, and firewall the ports you do
   not want public.
@@ -131,7 +197,7 @@ Per-machine settings for the CLI, beside `strata_manager.py`, never
 committed (see `local.env.example`): `STRATA_MGR_ROOT` (default
 `/srv/strata`), `STRATA_MGR_DIR`, `STRATA_MGR_LOG_DIR`, `STRATA_MGR_RUN_HOME`,
 `STRATA_MGR_USER`, `STRATA_MGR_PUBLIC_HOST`, `STRATA_MGR_LAB_SCRIPTS`,
-`STRATA_MGR_UPDATE_VERIFY`. `router install` writes the paths and the account
+`STRATA_MGR_UPDATE_VERIFY`, `STRATA_MGR_GITHUB_TOKEN`. `router install` writes the paths and the account
 into the unit as `Environment=` lines, so the installed router uses the same
 ones.
 
@@ -298,6 +364,7 @@ python strata_manager.py apikey [new|show|rename|revoke NAME]
 python strata_manager.py parallel [MODEL N|default] [--default N] [--now]
 python strata_manager.py doctor
 python strata_manager.py update [--check] [--install] [--ref TAG] [--verify]
+python strata_manager.py engines [check|stage ENGINE|promote OLD NEW|rollback [MODEL...]]
 python strata_manager.py router install|uninstall|start|stop|restart|status|logs
 python strata_manager.py --version
 ```
