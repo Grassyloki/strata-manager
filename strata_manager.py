@@ -679,8 +679,15 @@ def _git(*a: str) -> subprocess.CompletedProcess:
 
 def _code_version() -> str:
     """VERSION plus the checkout's commit, e.g. 1.1.0 (a1b2c3d), with -dirty for local edits."""
+    ver = sr.VERSION
+    try:                                  # the file on disk: after `update` moved the checkout, not what this
+        with open(os.path.join(HERE, "strata_registry.py")) as f:     # process imported before it
+            m = re.search(r'^VERSION = "([^"]+)"', f.read(), re.M)
+        ver = m.group(1) if m else ver
+    except OSError:
+        pass
     r = _git("describe", "--always", "--dirty", "--exclude", "*")
-    return f"{sr.VERSION} ({r.stdout.strip()})" if r.returncode == 0 and r.stdout.strip() else sr.VERSION
+    return f"{ver} ({r.stdout.strip()})" if r.returncode == 0 and r.stdout.strip() else ver
 
 
 def _installed_version() -> str:
