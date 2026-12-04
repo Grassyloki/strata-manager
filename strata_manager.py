@@ -1940,20 +1940,29 @@ def cmd_apikey(args):
 # =============================================================================
 # UPDATE (pull a new version of this code, check it, install it)
 # =============================================================================
+def _purge_bytecode() -> None:
+    """Drop the checkout's __pycache__ after git moved it. A .pyc records its source's size and mtime in whole
+    seconds, so a file git rewrites within the same second at the same size (PARALLEL_MAX = 8 -> 3) would
+    keep running the old code, even after a rollback."""
+    for d in (os.path.join(HERE, "__pycache__"), os.path.join(HERE, "tests", "__pycache__")):
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def _run_tests() -> bool:
     env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_MGR_")}
     env["STRATA_MGR_ENV_FILE"] = os.devnull         # the tests build their own sandbox; never the site's
-    r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=HERE, env=env,
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    r = subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=HERE, env=env,
                        capture_output=True, text=True)
-    tail = (r.stderr or r.stdout).strip().splitlines()[-3:]
+    tail = [ln for ln in (r.stderr or r.stdout).strip().splitlines() if ln.strip()][-2:]
     print("  tests: " + ("passed" if r.returncode == 0 else "FAILED") + "".join(f"\n    {ln}" for ln in tail))
     return r.returncode == 0
 
 
 def _registry_ok_with_checkout() -> bool:
     """The site's registry still loads with the code now in the checkout (a fresh interpreter)."""
-    r = subprocess.run([sys.executable, "-c", "import strata_registry as sr; sr.load_registry()"], cwd=HERE,
-                       capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-B", "-c", "import strata_registry as sr; sr.load_registry()"], cwd=HERE,
+                       capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     if r.returncode:
         print(f"  the new code refuses {sr.REGISTRY_FILE}:\n    {(r.stderr.strip().splitlines() or ['?'])[-1]}")
     return r.returncode == 0
@@ -2011,9 +2020,11 @@ def cmd_update(args):
         r = _git("merge", "--ff-only", new) if not args.ref else _git("checkout", "--quiet", "--detach", new)
         if r.returncode:
             _die(f"git: {r.stderr.strip()}")
+        _purge_bytecode()
         ok = (args.no_test or _run_tests()) and _registry_ok_with_checkout()
         if not ok:
             _git("checkout", "--quiet", old) if args.ref else _git("reset", "--quiet", "--keep", old)
+            _purge_bytecode()
             _die(f"the update did not pass its checks: back on {old[:7]}, nothing installed")
         print(f"  now at {_code_version()}")
     stale = _install_stale()
