@@ -2175,8 +2175,9 @@ def _tui_act_engines(stdscr):
         what = acts[j][1]
         if what == "stage":
             argv = ["engines", "stage", r["engine"]] + (["--force"] if r["state"] == "held" else [])
-            if r["state"] == "held" and not tui.confirm(stdscr, f"{r['engine']} is held ({r['note']}). Stage anyway?",
-                                                        default=False):
+            ask = (f"{r['engine']} is held ({r['note']}). Stage {r['latest']} anyway?" if r["state"] == "held" else
+                   f"Stage {r['latest']}: download and build it beside {r['running']} (nothing that serves changes)?")
+            if not tui.confirm(stdscr, ask, default=False):
                 continue
         else:
             if not tui.confirm(stdscr, f"Move {', '.join(r['used_by'])} to {what[8:]}? A loaded model is restarted "
