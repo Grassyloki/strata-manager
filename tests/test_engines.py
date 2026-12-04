@@ -204,6 +204,21 @@ class StageTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.eng, "eng-110-bin", "eng")))
         self.assertNotIn("e-110", sr.load_registry()["engines"])
 
+    def test_conflicting_patch_stops_and_blocks_a_rerun(self):
+        quiet = lambda *a, **k: None  # noqa: E731
+        up = os.path.join(self.d, "upstream")
+        with open(os.path.join(up, "serve.py"), "w") as f:          # upstream rewrites the patched line
+            f.write("print('v2 rewritten')\n")
+        git(up, "commit", "-q", "-am", "three")
+        git(up, "tag", "v1.2.0")
+        with self.assertRaises(se.EngineError) as cm:
+            se.stage(self.reg, "e", to="v1.2.0", log=quiet, fetch_release=lambda t: self.release)
+        self.assertIn("do not apply", str(cm.exception))
+        with self.assertRaises(se.EngineError) as cm:
+            se.stage(self.reg, "e", to="v1.2.0", log=quiet, fetch_release=lambda t: self.release)
+        self.assertIn("unresolved", str(cm.exception))
+        self.assertNotIn("e-120", sr.load_registry()["engines"])
+
     def test_not_newer_or_held(self):
         with self.assertRaises(se.EngineError):
             se.stage(self.reg, "e", to="v1.0.0", log=lambda *a, **k: None)

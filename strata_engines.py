@@ -179,7 +179,7 @@ def check(reg: dict, refresh: bool = False, fetch=latest_release) -> dict:
 
 
 def report(reg: dict, cache: dict | None = None) -> list[dict]:
-    """One row per engine: key, used_by, running tag, latest, state (current|update|held|unknown|untracked)."""
+    """One row per engine: key, used_by, running tag, latest, state (current|update|staged|held|unknown|untracked)."""
     cache = cache if cache is not None else (sr.read_json(CACHE_FILE, {}) or {})
     rows = []
     for k, e in reg.get("engines", {}).items():
@@ -202,6 +202,11 @@ def report(reg: dict, cache: dict | None = None) -> list[dict]:
             row["state"] = "held" if src.get("hold") else "update"
             if src.get("hold"):
                 row["note"] = src["hold"]
+            staged = [sk for sk, se_ in reg["engines"].items()
+                      if (se_.get("staged") or {}).get("from") == k and se_["staged"].get("tag") == c["tag"]]
+            if staged and row["state"] == "update":
+                row["state"] = "staged"
+                row["note"] = f"staged as {staged[0]}: `engines promote {k} {staged[0]}`"
         else:
             row["state"] = "current"
         rows.append(row)
@@ -210,7 +215,7 @@ def report(reg: dict, cache: dict | None = None) -> list[dict]:
 
 def pending(reg: dict) -> list[dict]:
     """Engines that serve a model and have an update upstream (from the cache; no network)."""
-    return [r for r in report(reg) if r["state"] == "update" and r["used_by"]]
+    return [r for r in report(reg) if r["state"] in ("update", "staged") and r["used_by"]]
 
 
 # =============================================================================
@@ -363,6 +368,10 @@ def stage(reg: dict, key: str, to: str = "", force: bool = False, log=print, fet
         have = _out(_git(new_dir, "rev-parse", "HEAD"))
         if have != commit:
             raise EngineError(f"{new_dir} exists and is not {target}: move it away first")
+        unmerged = _out(_git(new_dir, "diff", "--name-only", "--diff-filter=U"))
+        if unmerged or "<<<<<<<" in _out(_git(new_dir, "grep", "-l", "^<<<<<<< ", "--", ".")):
+            raise EngineError(f"{new_dir} still has unresolved patch conflicts ({unmerged or 'conflict markers'}): "
+                              "resolve them (and `git add` the files) before staging again")
         log(f"  reusing {new_dir} (already at {target})")
     else:
         r = _git(old_dir, "worktree", "add", "--detach", new_dir, commit)

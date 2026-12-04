@@ -2051,7 +2051,8 @@ def cmd_update(args):
 # =============================================================================
 # ENGINES (versions upstream, staged updates)
 # =============================================================================
-_ENGINE_STATE = {"current": ("up to date", _C_GREEN), "update": ("UPDATE", _C_YELLOW), "held": ("held", _C_DIM),
+_ENGINE_STATE = {"current": ("up to date", _C_GREEN), "update": ("UPDATE", _C_YELLOW),
+                 "staged": ("staged", _C_CYAN), "held": ("held", _C_DIM),
                  "unknown": ("unknown", _C_DIM), "untracked": ("no source", _C_DIM)}
 
 
