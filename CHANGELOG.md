@@ -8,6 +8,8 @@
   bind, exited, and the request got a 503 while the first frontend ran on with
   nobody owning it. The startup now takes the lock and skips a frontend that
   is already running.
+- Engines: an engine whose models were promoted to its staged successor shows
+  as `replaced` (the rollback target), no longer as `staged` with a promote hint.
 - TUI: staging an engine asks first (a stray Enter on the Engines screen used
   to start a download and build).
 - Example registry: Project Maya's configure step names `-DMAYA_ENABLE_CUDA=ON`

@@ -177,10 +177,14 @@ class StageTests(unittest.TestCase):
         self.assertEqual(cfg["args"][1], os.path.join(new, "serve.py"))
         with open(self.cfg) as f:
             self.assertEqual(json.load(f)["cwd"], self.old, "the old base config is untouched")
+        states = {r["engine"]: r["state"] for r in se.report(reg, {"o/r": {"tag": "v1.1.0"}})}
+        self.assertEqual(states["e"], "replaced", "promoted: the old engine is the rollback target, not 'staged'")
 
         se.rollback(reg, ["m"], log=quiet)
         reg = sr.load_registry()
         self.assertEqual(reg["models"]["m"]["engine"], "e")
+        states = {r["engine"]: r["state"] for r in se.report(reg, {"o/r": {"tag": "v1.1.0"}})}
+        self.assertEqual(states["e"], "staged", "rolled back: the staged one waits again")
         self.assertEqual(reg["models"]["m"]["profiles"]["p"]["config"], "configs/eng-base.json")
         self.assertNotIn(se.PREV_KEY, reg["models"]["m"])
 

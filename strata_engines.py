@@ -179,7 +179,7 @@ def check(reg: dict, refresh: bool = False, fetch=latest_release) -> dict:
 
 
 def report(reg: dict, cache: dict | None = None) -> list[dict]:
-    """One row per engine: key, used_by, running tag, latest, state (current|update|staged|held|unknown|untracked)."""
+    """One row per engine: key, used_by, running tag, latest, state (current|update|staged|replaced|held|unknown|untracked)."""
     cache = cache if cache is not None else (sr.read_json(CACHE_FILE, {}) or {})
     rows = []
     for k, e in reg.get("engines", {}).items():
@@ -204,7 +204,12 @@ def report(reg: dict, cache: dict | None = None) -> list[dict]:
                 row["note"] = src["hold"]
             staged = [sk for sk, se_ in reg["engines"].items()
                       if (se_.get("staged") or {}).get("from") == k and se_["staged"].get("tag") == c["tag"]]
-            if staged and row["state"] == "update":
+            serving = [sk for sk in staged if any(m.get("engine") == sk for m in reg["models"].values())]
+            if serving and not row["used_by"]:
+                # promoted: the models moved on and this one is what `engines rollback` returns them to
+                row["state"] = "replaced"
+                row["note"] = f"its models run on {serving[0]} now; kept for `engines rollback MODEL`"
+            elif staged and row["state"] == "update":
                 row["state"] = "staged"
                 row["note"] = f"staged as {staged[0]}: `engines promote {k} {staged[0]}`"
         else:
