@@ -2,14 +2,18 @@
 
 ## Unreleased
 
+- **Router: no second frontend at startup.** The router opened its ports and
+  then started the lazy frontends without the model's lock, so a request that
+  arrived in that moment started one of its own: the second frontend could not
+  bind, exited, and the request got a 503 while the first frontend ran on with
+  nobody owning it. The startup now takes the lock and skips a frontend that
+  is already running.
 - TUI: staging an engine asks first (a stray Enter on the Engines screen used
   to start a download and build).
 - Example registry: Project Maya's configure step names `-DMAYA_ENABLE_CUDA=ON`
   (without it the fresh build has no `maya` target); README says why build
   steps must repeat the running build's options.
-- Tests: the router test ports are chosen together, so none can be handed out
-  twice (a fake frontend that could not bind made the first router test get a
-  503 on CI); one sandbox a process whichever way the tests are run; the
+- Tests: the router test ports are chosen together; one sandbox a process whichever way the tests are run; the
   router's own output is kept and shown on CI.
 
 ## 1.2.0 (2026-12-03)

@@ -1724,12 +1724,18 @@ def main() -> None:
     router.start_listeners()
     for b in router.backends.values():
         if b.enabled and router.lazy(b):
-            try:
-                router.spawn(b)
-                b.state = "idle"
-            except Exception as e:  # noqa: BLE001
-                b.error = str(e)
-                log(f"{b.key}: cannot start: {e}")
+            # The ports are open already: a request may have started this frontend for its load. Without the
+            # lock and the check, two frontends started; the second could not bind, exited, and that request got
+            # a 503 while the first ran on unowned (CI run 47241360344).
+            with b.plock:
+                if router.proc_alive(b):
+                    continue
+                try:
+                    router.spawn(b)
+                    b.state = "idle"
+                except Exception as e:  # noqa: BLE001
+                    b.error = str(e)
+                    log(f"{b.key}: cannot start: {e}")
     router.save_state()
     for k in getattr(router, "_boot_preload", []) or []:
         if k in router.backends:
