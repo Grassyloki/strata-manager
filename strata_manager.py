@@ -2004,11 +2004,14 @@ def cmd_update(args):
     if new == old:
         print("  already up to date")
     else:
-        if _git("merge-base", "--is-ancestor", old, new).returncode:
+        back = bool(args.ref) and _git("merge-base", "--is-ancestor", new, old).returncode == 0
+        if not back and _git("merge-base", "--is-ancestor", old, new).returncode:
             _die(f"{target} is not ahead of this checkout (history was rewritten, or you are ahead of it): "
                  "not updating. Look with `git log --oneline --graph HEAD " + target + "`")
-        log_ = _git("log", "--oneline", "--no-decorate", f"{old}..{new}").stdout.strip().splitlines()
-        print(f"  {len(log_)} new commit(s) in {target}:")
+        log_ = _git("log", "--oneline", "--no-decorate",
+                    f"{new}..{old}" if back else f"{old}..{new}").stdout.strip().splitlines()
+        print(f"  going BACK to {target}: {len(log_)} commit(s) undone:" if back
+              else f"  {len(log_)} new commit(s) in {target}:")
         for ln in log_[:30]:
             print(f"    {ln}")
         stat = _git("diff", "--stat", old, new).stdout.strip().splitlines()
@@ -2839,7 +2842,8 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.set_defaults(fn=cmd_init)
     s = sub.add_parser("update", help="pull a new version of this code, test it, and (--install) restart on it")
     s.add_argument("--check", action="store_true", help="only show what is new")
-    s.add_argument("--ref", metavar="TAG", help="go to this tag/commit instead of the branch's upstream")
+    s.add_argument("--ref", metavar="TAG", help="go to this tag/commit instead of the branch's upstream (an older "
+                                                "release too: a pinned downgrade)")
     s.add_argument("--remote", default="origin")
     s.add_argument("--verify", action="store_true",
                    help="require a good GPG/SSH signature on the tag or commit (or STRATA_MGR_UPDATE_VERIFY=1)")

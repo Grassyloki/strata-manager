@@ -76,13 +76,13 @@ On the box (from the checkout):
 python strata_manager.py update --check          # what is new upstream, nothing changes
 python strata_manager.py update                  # fast-forward, run the tests, check the registry
 python strata_manager.py update --install        # ... and restart the router on the new code
-python strata_manager.py update --ref v1.2.0     # go to a tagged release instead of the branch tip
+python strata_manager.py update --ref v1.2.0     # go to a tagged release (newer or older) instead of the branch tip
 python strata_manager.py update --verify         # require a good GPG/SSH signature (or STRATA_MGR_UPDATE_VERIFY=1)
 ```
 
 `update` refuses to run unless the checkout is root's alone and has no local
-edits, only ever fast-forwards (a rewritten upstream history is refused, not
-merged), shows the incoming commits, runs the test suite and loads the site's
+edits, only ever fast-forwards its branch (a rewritten upstream history is
+refused, not merged; only an explicit `--ref` may go back to an older release), shows the incoming commits, runs the test suite and loads the site's
 registry with the new code; if either fails it goes back to the old commit
 and installs nothing. The router is restarted only with `--install` (or a
 later `router install`), and only if its files changed. A restart stops the
