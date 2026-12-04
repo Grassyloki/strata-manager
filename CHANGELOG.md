@@ -1,0 +1,34 @@
+# Changelog
+
+## 1.1.0 (2026-12-03)
+
+First public release.
+
+- **Security:** the router checks the API key on the headers before it reads
+  a request body, and refuses bodies over `router.max_body_mib` (256 MiB) with
+  413. Before, a client without a key could make it buffer an unbounded body.
+- **Security:** the router's status page shows other machines without a key
+  no model list.
+- **Security:** root writes into the service account's folder through
+  `O_EXCL` random temp files (no planted-symlink overwrite), and chowns with
+  fd-relative `fwalk` (no symlink race).
+- **Security:** `router install` and `update` refuse a checkout that anyone
+  but root can write; the installed copy is written atomically, root-owned,
+  with a `VERSION` stamp. The unit gets systemd hardening that leaves CUDA
+  alone.
+- New `update` command: fast-forward only, shows incoming commits, runs the
+  tests and checks the site registry before keeping the new code, optional
+  signature check (`--verify`), `--install` restarts the router on it.
+- No host-specific defaults in the code: `init` starts from
+  `examples/models.example.json` (or `--from FILE`); the default root is
+  `/srv/strata`; the paths are written into the unit so the installed router
+  matches the CLI.
+- `--version`; `router status` shows the installed and checkout versions.
+- `doctor`: lab scripts to check come from `STRATA_MGR_LAB_SCRIPTS`; checks
+  the checkout's ownership.
+- GitHub Actions runs the tests on Python 3.11-3.13.
+
+## 1.0
+
+The router rewrite: DeepSeek / GLM / Flash-Next behind one GPU owner, API
+keys, requests at once, KV streaming defaults, 1M-context profiles.

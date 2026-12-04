@@ -48,7 +48,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import strata_registry as sr  # noqa: E402
 
-VERSION = "1.0"
+VERSION = sr.VERSION
 
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
               "trailers", "transfer-encoding", "upgrade", "proxy-connection"}
@@ -80,6 +80,10 @@ def log(msg: str) -> None:
                 f.write(line + "\n")
         except OSError:
             pass
+
+
+class BodyTooLarge(Exception):
+    pass
 
 
 class Busy(Exception):
@@ -1279,7 +1283,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ip = self._client_ip()
         return ip.startswith("127.") or ip in ("::1", "::ffff:127.0.0.1")
 
-    def _read_body(self) -> bytes | None:
+    def _has_body(self) -> bool:
+        return ("chunked" in (self.headers.get("Transfer-Encoding") or "").lower()
+                or (self.headers.get("Content-Length") or "0").strip() not in ("", "0"))
+
+    def _read_body(self, limit: int) -> bytes | None:
+        """The request body, at most `limit` bytes (BodyTooLarge past that, before reading it)."""
         if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             out = bytearray()
             while True:
@@ -1289,9 +1298,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     while self.rfile.readline(65537) not in (b"\r\n", b"\n", b""):
                         pass
                     return bytes(out)
+                if len(out) + size > limit:
+                    raise BodyTooLarge(len(out) + size)
                 out += self.rfile.read(size)
                 self.rfile.readline(3)
         n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise BodyTooLarge(n)
         return self.rfile.read(n) if n > 0 else (b"" if self.command in ("POST", "PUT", "PATCH") else None)
 
     def _send_json(self, status: int, doc, headers: dict | None = None) -> None:
@@ -1359,20 +1372,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ dispatch
     def _handle(self):
-        try:
-            body = self._read_body()
-        except (ValueError, OSError):
-            self.close_connection = True
-            return
         router = self.server.router
         path = urlsplit(self.path).path.rstrip("/") or "/"
         b = self.server.backend
+        # The key is checked on the headers alone: a client without one never gets its body read.
         self.authed = router.keys.enabled and self._client_key() is not None
         if router.keys.enabled and not self.authed and self._needs_key(path):
+            pending = self._has_body()
+            self.close_connection = self.close_connection or pending
             return self._send_json(401, {"type": "error", "error": {
                 "type": "authentication_error", "code": "invalid_api_key",
                 "message": "missing or wrong API key: send 'Authorization: Bearer <key>' or 'x-api-key: <key>'"}},
-                {"WWW-Authenticate": 'Bearer realm="strata"'})
+                {"WWW-Authenticate": 'Bearer realm="strata"', **({"Connection": "close"} if pending else {})})
+        limit = int(float(router.rs.get("max_body_mib") or sr.ROUTER_DEFAULTS["max_body_mib"]) * (1 << 20))
+        try:
+            body = self._read_body(limit)
+        except BodyTooLarge as e:
+            self.close_connection = True
+            return self._send_json(413, {"type": "error", "error": {
+                "type": "invalid_request_error", "code": "request_too_large",
+                "message": f"request body of {e.args[0]} bytes is over the router's limit of {limit} "
+                           f"(router.max_body_mib)"}}, {"Connection": "close"})
+        except (ValueError, OSError):
+            self.close_connection = True
+            return
         try:
             if b is None:
                 if path.startswith("/router"):
@@ -1459,6 +1482,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _status_page(self) -> None:
         router = self.server.router
+        if router.keys.enabled and not self.authed and not self._loopback():
+            # Other machines without a key learn only that this is the router, not what runs on it.
+            return self._send_html(200, STATUS_PAGE % (
+                "<p>An API key is required: send <code>Authorization: Bearer &lt;key&gt;</code> or "
+                "<code>x-api-key</code> to <code>/v1/...</code>. Each model's own port serves a web chat "
+                "that asks for the key once.</p>"))
         st = router.status()
         rows = []
         for k, m in st["models"].items():

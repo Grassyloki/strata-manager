@@ -4,26 +4,23 @@ strata_manager.py -- control plane for the Strata model servers on this box.
 
 The servers themselves are run by strata_router.py, a systemd service
 (`strata-router`, user `strata`) that owns every public port and decides which
-model holds the two V100s. This tool is its client and its installer: it
-writes the model registry, installs and restarts the service, switches
-models and profiles, pins a model, puts the GPUs on hold, saves and restores
-groups (one of which starts at boot), tests and benchmarks, follows logs, and
-shows a live TUI of the GPUs, the host and the token counts.
+model holds the GPUs. This tool is its client and its installer: it writes the
+model registry, installs, updates and restarts the service, switches models
+and profiles, pins a model, puts the GPUs on hold, saves and restores groups
+(one of which starts at boot), manages the clients' API keys, tests and
+benchmarks, follows logs, and shows a live TUI of the GPUs, the host and the
+token counts.
 
     python strata_manager.py                      # TUI
     python strata_manager.py status
-    python strata_manager.py load glm             # swap GLM-5.3 onto the GPUs now
+    python strata_manager.py load glm             # swap a model onto the GPUs now
     python strata_manager.py restart deepseek --profile full
     python strata_manager.py keepalive flashnext  # never unload / swap it out
     python strata_manager.py hold --for 2h        # give the GPUs to something else
-    python strata_manager.py benchmark glm --profile maya-m --profile maya-l
+    python strata_manager.py update --install     # pull the code, test it, reinstall the router
 
-Models are served on:
-    :10100   the router port -- the request's "model" picks the server
-    :10105   DeepSeek-V4.1-Flash   (deepseek-v4.1-flash)
-    :10120   GLM-5.3-Flash         (glm-5.3-flash)
-    :10130   Qwen3.8-Flash-Next    (qwen3.8-flash-next)
-Run as root.
+The models, their ports and engines live in the registry (models.json under
+STRATA_MGR_DIR), not in this code. Run as root.
 """
 from __future__ import annotations
 
@@ -58,7 +55,7 @@ API_TESTER_CFG = os.path.join(HERE, ".api_tester.json")
 
 TEST_PROMPT = "Briefly explain what a buffer overflow is."
 # The lab benches' prompts and settings (temperature 0, thinking off), so the numbers compare with
-# /mnt/stor1/strata/bench-dsv41.py and the glm53 / flashnext lab tables.
+# the engines' own lab benchmark scripts.
 BENCH_PROMPTS = {
     "code": "Write a Python module implementing an LRU cache with TTL expiry, thread safety, and a decorator form. "
             "Include type hints and docstrings.",
@@ -126,16 +123,22 @@ def _chown_run_user(path: str) -> None:
         pw = pwd.getpwnam(sr.RUN_USER)
     except KeyError:
         return
-    if not os.path.isdir(path):
+    if os.path.islink(path) or not os.path.isdir(path):
         try:
             os.lchown(path, pw.pw_uid, pw.pw_gid)
         except OSError:
             pass
         return
-    for root, dirs, files in os.walk(path):
-        for n in [root] + [os.path.join(root, x) for x in dirs + files]:
+    # fwalk + dir fds: the service account owns these folders, so a path walk could be raced with a symlink
+    # into /etc; chown relative to the open folder never leaves it.
+    for _root, dirs, files, rootfd in os.fwalk(path, follow_symlinks=False):
+        try:
+            os.chown(rootfd, pw.pw_uid, pw.pw_gid)
+        except OSError:
+            pass
+        for n in dirs + files:
             try:
-                os.lchown(n, pw.pw_uid, pw.pw_gid)
+                os.chown(n, pw.pw_uid, pw.pw_gid, dir_fd=rootfd, follow_symlinks=False)
             except OSError:
                 pass
 
@@ -535,30 +538,37 @@ def _mem_bar_line(h, width=20):
 # INIT / INSTALL
 # =============================================================================
 def cmd_init(args):
-    """Write the registry (the three servers of 2026-11-24) and a boot group."""
+    """Write a starting registry (the shipped example, or --from FILE) and a boot group."""
+    src = os.path.abspath(args.from_file) if args.from_file else sr.EXAMPLE_REGISTRY
     if os.path.exists(sr.REGISTRY_FILE) and not args.force:
-        _die(f"{sr.REGISTRY_FILE} exists (--force rewrites it; the copied configs are kept unless "
+        _die(f"{sr.REGISTRY_FILE} exists (--force rewrites it; base configs already there are kept unless "
              "--force-configs)")
+    try:
+        reg = sr.default_registry(src)
+    except (OSError, ValueError, sr.RegistryError) as e:
+        _die(f"{src}: {e}")
     os.makedirs(sr.CONFIG_DIR, exist_ok=True)
-    for dst, src in sr.DEFAULT_CONFIG_SOURCES.items():
-        d = os.path.join(sr.CONFIG_DIR, dst)
-        if os.path.exists(d) and not args.force_configs:
-            print(f"  kept    {d}")
-            continue
-        os.makedirs(os.path.dirname(d), exist_ok=True)
-        shutil.copy2(src, d)
-        print(f"  copied  {src}\n       -> {d}")
-    reg = sr.default_registry()
+    if not args.from_file:                      # the example's base configs, as templates to edit
+        for root, _dirs, files in os.walk(sr.EXAMPLE_CONFIG_DIR):
+            for n in files:
+                s_ = os.path.join(root, n)
+                d = os.path.join(sr.CONFIG_DIR, os.path.relpath(s_, sr.EXAMPLE_CONFIG_DIR))
+                if os.path.exists(d) and not args.force_configs:
+                    print(f"  kept    {d}")
+                    continue
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+                shutil.copy2(s_, d)
+                print(f"  copied  {d} (template: edit its paths)")
     sr.save_registry(reg)
-    print(f"  wrote   {sr.REGISTRY_FILE}")
+    print(f"  wrote   {sr.REGISTRY_FILE} (from {src})")
     groups = sr.load_groups()
     if not groups["slots"]:
-        groups["slots"]["1"] = {"name": "all three, unloaded", "saved": int(time.time()),
+        groups["slots"]["1"] = {"name": "every model, unloaded", "saved": int(time.time()),
                                 "members": [{"model": k, "profile": m["default_profile"]}
                                             for k, m in reg["models"].items()]}
         groups["boot"] = 1
         sr.save_groups(groups)
-        print(f"  wrote   {sr.GROUPS_FILE} (slot 1 = all three, started at boot)")
+        print(f"  wrote   {sr.GROUPS_FILE} (slot 1 = every model, started at boot)")
     for d in (sr.RUN_DIR, sr.BENCH_DIR, sr.LOG_DIR):
         os.makedirs(d, exist_ok=True)
     if sr.router_settings(reg)["require_api_key"]:
@@ -568,13 +578,39 @@ def cmd_init(args):
     _chown_run_user(sr.MGR_DIR)
     _chown_run_user(sr.LOG_DIR)
     _seed_api_tester(reg, force=True)
-    print("\n  Next: `strata_manager.py router install` (writes and starts the systemd unit).")
+    missing = sorted({sr.resolve(p["config"]) for m in reg["models"].values() for p in m["profiles"].values()
+                      if p.get("config") and not os.path.exists(sr.resolve(p["config"]))})
+    for m in missing:
+        print(f"  todo    write the base run config {m}")
+    print(f"\n  Next: edit {sr.REGISTRY_FILE} for your engines and models, `strata_manager.py doctor`,\n"
+          "        then `strata_manager.py router install` (writes and starts the systemd unit).")
+
+
+# The settings the installed router needs: it does not read local.env, so the unit carries them.
+UNIT_ENV = ("STRATA_MGR_ROOT", "STRATA_MGR_DIR", "STRATA_MGR_LOG_DIR", "STRATA_MGR_RUN_HOME", "STRATA_MGR_USER",
+            "STRATA_MGR_ALLOWED_HOSTS")
+
+
+def _unit_env() -> str:
+    vals = {"STRATA_MGR_ROOT": sr.STRATA_ROOT, "STRATA_MGR_DIR": sr.MGR_DIR, "STRATA_MGR_LOG_DIR": sr.LOG_DIR,
+            "STRATA_MGR_RUN_HOME": sr.RUN_HOME, "STRATA_MGR_USER": sr.RUN_USER,
+            "STRATA_MGR_ALLOWED_HOSTS": os.environ.get("STRATA_MGR_ALLOWED_HOSTS", "")}
+    out = []
+    for k in UNIT_ENV:
+        v = vals[k]
+        if not v:
+            continue
+        if any(c in v for c in '"\\\n%$'):
+            _die(f"{k}={v!r}: quotes, backslashes, %, $ or newlines can't go into the systemd unit")
+        out.append(f'Environment="{k}={v}"')
+    return "\n".join(out)
 
 
 def _unit_text() -> str:
-    return f"""# Written by {os.path.join(HERE, 'strata_manager.py')} (router install). Edit there, not here.
+    return f"""# Written by {os.path.join(HERE, 'strata_manager.py')} (router install), version {sr.VERSION}.
+# Edit there (or local.env), not here: the next `router install` rewrites this file.
 [Unit]
-Description=Strata router: one GPU owner for the Strata / Maya model servers (ports 10100, 10105, 10120, 10130)
+Description=Strata router: one GPU owner for the Strata / Maya model servers
 Documentation=file://{os.path.join(HERE, 'README.md')}
 Wants=network-online.target
 After=network-online.target nvidia-persistenced.service
@@ -586,6 +622,7 @@ User={sr.RUN_USER}
 Group={sr.RUN_USER}
 WorkingDirectory={sr.RUN_HOME}
 Environment=HOME={sr.RUN_HOME} PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+{_unit_env()}
 ExecStart=/usr/bin/python3 {INSTALL_DIR}/strata_router.py --boot
 Restart=on-failure
 RestartSec=10
@@ -597,10 +634,69 @@ KillMode=mixed
 TimeoutStopSec=120
 LimitMEMLOCK=infinity
 LimitNOFILE=1048576
+# Hardening that leaves the GPUs alone. Not here on purpose: NoNewPrivileges / ProtectKernelModules (CUDA may
+# run the setuid nvidia-modprobe to load nvidia-uvm), DevicePolicy / ProtectClock (they close /dev/nvidia*),
+# PrivateTmp (engines and tools outside the unit may share /tmp).
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
 """
+
+
+def _unsafe_source() -> list[str]:
+    """Why the code in HERE must not be installed: the router runs whatever is copied, so the checkout must be
+    root's and nobody else may write it (or the folder above it)."""
+    bad = []
+    for p in [os.path.dirname(HERE), HERE] + [os.path.join(HERE, f) for f in INSTALL_FILES]:
+        try:
+            st = os.stat(p)
+        except OSError as e:
+            bad.append(f"{p}: {e.strerror}")
+            continue
+        if st.st_uid != 0:
+            bad.append(f"{p} is owned by uid {st.st_uid}, not root")
+        if st.st_mode & 0o022:
+            bad.append(f"{p} is group/world-writable ({oct(st.st_mode & 0o777)})")
+    return bad
+
+
+def _git(*a: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", HERE, *a], capture_output=True, text=True)
+
+
+def _code_version() -> str:
+    """VERSION plus the checkout's commit, e.g. 1.1.0 (a1b2c3d), with -dirty for local edits."""
+    r = _git("describe", "--always", "--dirty", "--exclude", "*")
+    return f"{sr.VERSION} ({r.stdout.strip()})" if r.returncode == 0 and r.stdout.strip() else sr.VERSION
+
+
+def _installed_version() -> str:
+    try:
+        with open(os.path.join(INSTALL_DIR, "VERSION")) as f:
+            return f.read().strip()
+    except OSError:
+        return "unknown"
+
+
+def _install_files() -> None:
+    bad = _unsafe_source()
+    if bad:
+        _die("not installing from a checkout others can write:\n    " + "\n    ".join(bad)
+             + f"\n  fix: chown -R root:root {HERE} && chmod -R go-w {HERE}")
+    os.makedirs(INSTALL_DIR, mode=0o755, exist_ok=True)
+    os.chown(INSTALL_DIR, 0, 0)
+    os.chmod(INSTALL_DIR, 0o755)
+    for f in INSTALL_FILES:
+        with open(os.path.join(HERE, f)) as fh:
+            sr._atomic_write(os.path.join(INSTALL_DIR, f), fh.read(), 0o644)
+    sr._atomic_write(os.path.join(INSTALL_DIR, "VERSION"), _code_version() + "\n", 0o644)
+    print(f"  copied {', '.join(INSTALL_FILES)} -> {INSTALL_DIR} ({_code_version()})")
 
 
 def _file_hash(path: str) -> str:
@@ -632,13 +728,9 @@ def cmd_router(args):
         if not os.path.exists(sr.REGISTRY_FILE):
             _die("no registry yet: run `strata_manager.py init` first")
         _reg()
-        os.makedirs(INSTALL_DIR, exist_ok=True)
-        for f in INSTALL_FILES:
-            shutil.copy2(os.path.join(HERE, f), os.path.join(INSTALL_DIR, f))
-            os.chmod(os.path.join(INSTALL_DIR, f), 0o644)
-        print(f"  copied {', '.join(INSTALL_FILES)} -> {INSTALL_DIR}")
-        with open(UNIT_FILE, "w") as f:
-            f.write(_unit_text())
+        unit = _unit_text()
+        _install_files()
+        sr._atomic_write(UNIT_FILE, unit, 0o644)
         print(f"  wrote  {UNIT_FILE}")
         _systemctl("daemon-reload")
         _systemctl("enable", UNIT_NAME)
@@ -648,7 +740,7 @@ def cmd_router(args):
         return
     if act == "uninstall":
         _systemctl("disable", "--now", UNIT_NAME)
-        for p in [UNIT_FILE] + [os.path.join(INSTALL_DIR, f) for f in INSTALL_FILES]:
+        for p in [UNIT_FILE] + [os.path.join(INSTALL_DIR, f) for f in (*INSTALL_FILES, "VERSION")]:
             try:
                 os.remove(p)
                 print(f"  removed {p}")
@@ -669,7 +761,9 @@ def cmd_router(args):
     a, e = _unit_state()
     print(f"  {UNIT_NAME}: {a}, {e}; main pid {_router_pid() or '-'}")
     stale = _install_stale()
-    print(f"  installed copy in {INSTALL_DIR}: " + ("up to date" if not stale else f"STALE ({', '.join(stale)})"))
+    print(f"  installed copy in {INSTALL_DIR}: {_installed_version()}, "
+          + ("up to date" if not stale else f"STALE ({', '.join(stale)}): `router install` updates it"))
+    print(f"  this checkout: {_code_version()}")
     st = _status()
     if st:
         r = st["router"]
@@ -1653,17 +1747,26 @@ def cmd_doctor(args):
         chk(not busy, "GPUs free while no model is loaded",
             "something else holds them (Unsloth Studio?): " + ", ".join(f"GPU{g['index']} {g['used_mb']} MiB" for g in busy))
     lab_conflicts = []
-    for path, port in (("/mnt/stor1/glm53-lab/run-maya.sh", 10120), ("/mnt/stor1/glm53-lab/run-llama.sh", 10120),
-                       ("/mnt/stor1/flashnext-lab/run.sh", 10130), ("/mnt/stor1/flashnext-lab/serve-best.sh", 10130)):
-        try:
-            with open(path) as f:
-                code = [ln for ln in f if not ln.lstrip().startswith("#")]
-            if any(str(port) in ln for ln in code):
-                lab_conflicts.append(f"{path} uses :{port}")
-        except OSError:
-            pass
-    chk(not lab_conflicts, "lab scripts stay off the router's ports", "; ".join(lab_conflicts))
+    used = {m["port"] for m in reg["models"].values()} | {m["backend_port"] for m in reg["models"].values()}
+    used.add(_router_port(reg))
+    for path in os.environ.get("STRATA_MGR_LAB_SCRIPTS", "").replace(",", " ").split():
+        port = next((p for p in sorted(used) if _mentions_port(path, p)), None)
+        if port:
+            lab_conflicts.append(f"{path} uses :{port}")
+    if os.environ.get("STRATA_MGR_LAB_SCRIPTS"):
+        chk(not lab_conflicts, "lab scripts stay off the router's ports", "; ".join(lab_conflicts))
+    chk(not _unsafe_source(), f"this checkout ({HERE}) is root's alone", "; ".join(_unsafe_source()))
     print("\n  " + ("all good" if ok_all else "some checks failed"))
+
+
+def _mentions_port(path: str, port: int) -> bool:
+    """A lab script (STRATA_MGR_LAB_SCRIPTS in local.env) that would start a server on a router port."""
+    try:
+        with open(path) as f:
+            code = [ln for ln in f if not ln.lstrip().startswith("#")]
+    except OSError:
+        return False
+    return any(re.search(rf"(?<!\d){port}(?!\d)", ln) for ln in code)
 
 
 def _seed_api_tester(reg: dict, force: bool = False) -> None:
@@ -1746,7 +1849,7 @@ def _print_client_setup(reg: dict, key: str) -> None:
 
 def _sync_api_testers(old: str, new: str) -> None:
     """The API tester configs that carry a revoked key get the first remaining one."""
-    for path in (API_TESTER_CFG, "/root/.api_tester.json"):
+    for path in (API_TESTER_CFG, os.path.expanduser("~/.api_tester.json")):
         doc = sr.read_json(path, None)
         if not isinstance(doc, dict):
             continue
@@ -1811,6 +1914,96 @@ def cmd_apikey(args):
         _save_keys(rest)
         print(f"  Revoked {k['name']!r}: requests with it get 401 from now on.")
         _sync_api_testers(k["key"], rest[0]["key"])
+
+
+# =============================================================================
+# UPDATE (pull a new version of this code, check it, install it)
+# =============================================================================
+def _run_tests() -> bool:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_MGR_")}
+    env["STRATA_MGR_ENV_FILE"] = os.devnull         # the tests build their own sandbox; never the site's
+    r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=HERE, env=env,
+                       capture_output=True, text=True)
+    tail = (r.stderr or r.stdout).strip().splitlines()[-3:]
+    print("  tests: " + ("passed" if r.returncode == 0 else "FAILED") + "".join(f"\n    {ln}" for ln in tail))
+    return r.returncode == 0
+
+
+def _registry_ok_with_checkout() -> bool:
+    """The site's registry still loads with the code now in the checkout (a fresh interpreter)."""
+    r = subprocess.run([sys.executable, "-c", "import strata_registry as sr; sr.load_registry()"], cwd=HERE,
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(f"  the new code refuses {sr.REGISTRY_FILE}:\n    {(r.stderr.strip().splitlines() or ['?'])[-1]}")
+    return r.returncode == 0
+
+
+def cmd_update(args):
+    """Fast-forward this checkout to its upstream (or --ref), check it, and optionally reinstall the router."""
+    if not os.path.isdir(os.path.join(HERE, ".git")):
+        _die(f"{HERE} is not a git checkout: clone the repository and run it from there (README: Updating)")
+    bad = _unsafe_source()
+    if bad:
+        _die("this checkout can be written by others: " + "; ".join(bad))
+    if _git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        _die("the checkout has local edits: commit or stash them first (`git -C " + HERE + " status`)")
+    verify = args.verify or os.environ.get("STRATA_MGR_UPDATE_VERIFY", "") not in ("", "0", "no", "false")
+    print(f"  checkout {HERE}: {_code_version()}")
+    r = _git("fetch", "--tags", "--prune", args.remote)
+    if r.returncode:
+        _die(f"git fetch {args.remote}: {r.stderr.strip()}")
+    if args.ref:
+        target = args.ref
+    else:
+        up = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+        if up.returncode:
+            _die("this branch has no upstream: `update --ref v1.2.0` (a tag) or set one with "
+                 "`git branch --set-upstream-to origin/main`")
+        target = up.stdout.strip()
+    new = _git("rev-parse", "--verify", "--quiet", f"{target}^{{commit}}").stdout.strip()
+    if not new:
+        _die(f"no such commit, tag or branch: {target}")
+    old = _git("rev-parse", "HEAD").stdout.strip()
+    if verify:
+        is_tag = _git("rev-parse", "--verify", "--quiet", f"refs/tags/{target}").returncode == 0
+        v = _git("verify-tag", target) if is_tag else _git("verify-commit", new)
+        if v.returncode:
+            _die(f"signature check of {target} failed (--verify / STRATA_MGR_UPDATE_VERIFY):\n    "
+                 + (v.stderr.strip() or "unsigned"))
+        print(f"  signature of {target}: good")
+    if new == old:
+        print("  already up to date")
+    else:
+        if _git("merge-base", "--is-ancestor", old, new).returncode:
+            _die(f"{target} is not ahead of this checkout (history was rewritten, or you are ahead of it): "
+                 "not updating. Look with `git log --oneline --graph HEAD " + target + "`")
+        log_ = _git("log", "--oneline", "--no-decorate", f"{old}..{new}").stdout.strip().splitlines()
+        print(f"  {len(log_)} new commit(s) in {target}:")
+        for ln in log_[:30]:
+            print(f"    {ln}")
+        stat = _git("diff", "--stat", old, new).stdout.strip().splitlines()
+        if stat:
+            print(f"  {stat[-1].strip()}")
+        if args.check:
+            print("  (--check: nothing changed)")
+            return
+        r = _git("merge", "--ff-only", new) if not args.ref else _git("checkout", "--quiet", "--detach", new)
+        if r.returncode:
+            _die(f"git: {r.stderr.strip()}")
+        ok = (args.no_test or _run_tests()) and _registry_ok_with_checkout()
+        if not ok:
+            _git("checkout", "--quiet", old) if args.ref else _git("reset", "--quiet", "--keep", old)
+            _die(f"the update did not pass its checks: back on {old[:7]}, nothing installed")
+        print(f"  now at {_code_version()}")
+    stale = _install_stale()
+    if not stale:
+        print("  the installed router already runs this code")
+        return
+    if not args.install:
+        print(f"  router code changed ({', '.join(stale)}): `strata_manager.py router install` restarts it with "
+              "this version (the loaded model reloads on its next request)")
+        return
+    cmd_router(argparse.Namespace(action="install", lines=0, follow=False))
 
 
 def _lan_ip() -> str:
@@ -2332,6 +2525,7 @@ The servers are run by the {UNIT_NAME} systemd unit (user {sr.RUN_USER}), which 
 every public port and gives the GPUs to one model at a time; this tool is its client.
 Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
 """)
+    p.add_argument("--version", action="version", version=f"strata-manager {_code_version()}")
     sub = p.add_subparsers(dest="cmd")
 
     s = sub.add_parser("status", help="router, models, GPU owner, tokens")
@@ -2454,10 +2648,20 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.add_argument("-n", "--lines", type=int, default=100)
     s.add_argument("-f", "--follow", action="store_true")
     s.set_defaults(fn=cmd_router)
-    s = sub.add_parser("init", help="write the registry with the DeepSeek / GLM / Flash-Next servers")
+    s = sub.add_parser("init", help="write a starting registry (the shipped example, or --from FILE)")
+    s.add_argument("--from", dest="from_file", metavar="FILE", help="a registry JSON to start from")
     s.add_argument("--force", action="store_true")
-    s.add_argument("--force-configs", action="store_true", help="also re-copy the base configs from the labs")
+    s.add_argument("--force-configs", action="store_true", help="also re-copy the example base configs")
     s.set_defaults(fn=cmd_init)
+    s = sub.add_parser("update", help="pull a new version of this code, test it, and (--install) restart on it")
+    s.add_argument("--check", action="store_true", help="only show what is new")
+    s.add_argument("--ref", metavar="TAG", help="go to this tag/commit instead of the branch's upstream")
+    s.add_argument("--remote", default="origin")
+    s.add_argument("--verify", action="store_true",
+                   help="require a good GPG/SSH signature on the tag or commit (or STRATA_MGR_UPDATE_VERIFY=1)")
+    s.add_argument("--install", action="store_true", help="then `router install` if the router code changed")
+    s.add_argument("--no-test", action="store_true", help="skip the test suite")
+    s.set_defaults(fn=cmd_update)
     s = sub.add_parser("doctor", help="check the install end to end")
     s.set_defaults(fn=cmd_doctor)
     s = sub.add_parser("apikey", help="the clients' API keys: list | show NAME | new NAME | rename NAME NEW | revoke NAME")

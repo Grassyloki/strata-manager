@@ -46,7 +46,10 @@ import os
 import re
 import secrets
 import socket
+import tempfile
 import time
+
+VERSION = "1.1.0"          # strata_manager.py and strata_router.py report this; tag releases v<VERSION>
 
 # =============================================================================
 # SETTINGS (environment, then local.env beside this file)
@@ -84,7 +87,7 @@ def _env(name: str, default: str) -> str:
 
 
 RUN_USER = _env("STRATA_MGR_USER", "strata")
-STRATA_ROOT = _env("STRATA_MGR_ROOT", "/mnt/stor1/strata")
+STRATA_ROOT = _env("STRATA_MGR_ROOT", "/srv/strata")
 MGR_DIR = _env("STRATA_MGR_DIR", os.path.join(STRATA_ROOT, "manager"))
 REGISTRY_FILE = os.path.join(MGR_DIR, "models.json")
 CONFIG_DIR = os.path.join(MGR_DIR, "configs")
@@ -130,6 +133,7 @@ ROUTER_DEFAULTS = {
     "allowed_hosts": [],          # without a key: extra DNS names clients use (the DNS-rebinding check)
     "parallel": 4,                # requests each model's engine runs at once (1 = one at a time); a model's or a
                                   # profile's own "parallel" wins
+    "max_body_mib": 256,          # the largest request body the router accepts (base64 images, long prompts)
 }
 
 PARALLEL_MAX = 8                  # the engines' own limit (Strata --batch, DeepSeek/Maya --parallel)
@@ -161,15 +165,27 @@ def save_registry(reg: dict, path: str = REGISTRY_FILE) -> None:
     write_json(path, reg)
 
 
+def _atomic_write(path: str, text: str, mode: int) -> None:
+    """Write via a fresh temp file (O_EXCL, random name) and rename it over `path`. The manager runs as root
+    in folders the service account owns: a predictable temp name there could be a planted symlink."""
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{os.path.basename(path)}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_json(path: str, doc, mode: int | None = None) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w") as f:
-        json.dump(doc, f, indent=1)
-        f.write("\n")
-    if mode is not None:
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    _atomic_write(path, json.dumps(doc, indent=1) + "\n", 0o644 if mode is None else mode)
 
 
 def read_json(path: str, default=None):
@@ -190,8 +206,11 @@ def validate(reg: dict) -> None:
     engines, models = reg.get("engines") or {}, reg.get("models") or {}
     rs = router_settings(reg)
     if not isinstance(rs["allowed_hosts"], list):
-        raise RegistryError('router.allowed_hosts must be a list of names, e.g. ["aibox.lan"]')
+        raise RegistryError('router.allowed_hosts must be a list of names, e.g. ["gpu.example.lan"]')
     _check_parallel(rs["parallel"], "router.parallel")
+    mb = rs["max_body_mib"]
+    if isinstance(mb, bool) or not isinstance(mb, (int, float)) or not 1 <= mb <= 65536:
+        raise RegistryError(f"router.max_body_mib must be a number of MiB, 1..65536, not {mb!r}")
     ports: dict[int, str] = {int(rs["port"]): "the router"}
     for key, e in engines.items():
         for need in ("python", "server", "engine_arg"):
@@ -410,12 +429,7 @@ def mask_key(key: str) -> str:
 
 
 def _write_private(path: str, text: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    _atomic_write(path, text, 0o600)
 
 
 def load_api_keys() -> list[dict]:
@@ -621,157 +635,18 @@ def save_groups(doc: dict) -> None:
 
 
 # =============================================================================
-# THE DEFAULT REGISTRY (what `init` writes): the three servers of 2026-11-24
+# THE EXAMPLE REGISTRY (what `init` writes when given nothing else)
 # =============================================================================
-DSV41_SRC = "/mnt/stor1/strata/src-dsv41"
-FLASHNEXT_TERMINAL = "/mnt/stor1/flashnext-lab/engines/strata-v0220/terminal"
-MAYA_ROOT = "/mnt/stor1/glm53-lab/engines/maya-1181"  # v1.1.81 since 2026-11-25 (was dsv41-lab/engines/project-maya, v1.1.76)
-
-# base config source -> file under configs/ (copied once by `init`)
-DEFAULT_CONFIG_SOURCES = {
-    "deepseek/ud-q8.json": "/mnt/stor1/strata/configs/dsv41-ud-q8.json",
-    "glm/maya-m.json": "/mnt/stor1/glm53-lab/configs/maya-m.json",
-    "glm/maya-l.json": "/mnt/stor1/glm53-lab/configs/maya-l.json",
-    "flashnext/ud-q4_k_xl.json": "/mnt/stor1/flashnext-lab/configs/flashnext-best.json",
-}
+EXAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples")
+EXAMPLE_REGISTRY = os.path.join(EXAMPLES_DIR, "models.example.json")
+EXAMPLE_CONFIG_DIR = os.path.join(EXAMPLES_DIR, "configs")
 
 
-def default_registry() -> dict:
-    return {
-        "router": {"port": 10100, "host": "0.0.0.0", "default_model": "deepseek",
-                   "allowed_hosts": ["aibox.example.lan"], "parallel": 4},
-        "engines": {
-            "strata-dsv41": {
-                "desc": "strata-dsv41 0.1.59.1 (tag v0.2.13.1, sm_70 build) behind its own serve.server",
-                "python": "/mnt/stor1/strata/venv/bin/python",
-                "server": ["-m", "serve.server"],
-                "cwd": DSV41_SRC,
-                "engine_arg": "strata",
-                "api": "strata",
-                "extra_args": ["--offline"],
-            },
-            "strata-0220": {
-                "desc": "Strata v0.2.20 prebuilt CUDA 12 engine (0.1.66) + its terminal server",
-                "python": f"{FLASHNEXT_TERMINAL}/.venv/bin/python",
-                "server": [f"{FLASHNEXT_TERMINAL}/serve/server.py"],
-                "cwd": FLASHNEXT_TERMINAL,
-                "engine_arg": "strata",
-                "api": "strata",
-                "default_args": {"--kv-resident": "32768"},   # KV streaming: slots take ~1 GiB, not 3.65 (256K)
-            },
-            "maya": {
-                "desc": "Project Maya (maya binary, built 2026-11-24) + its serve/server.py",
-                "python": "/mnt/stor1/strata/venv/bin/python",
-                "server": ["serve/server.py"],
-                "cwd": MAYA_ROOT,
-                "engine_arg": "maya",
-                "api": "maya",
-                "parallel_arg": "--parallel",   # Maya's server passes the engine's own flag through
-                "default_args": {"--kv-streaming": "on"},
-            },
-        },
-        "models": {
-            "deepseek": {
-                "name": "DeepSeek-V4.1-Flash",
-                "model_id": "deepseek-v4.1-flash",
-                "aliases": ["dsv41", "deepseek-v4.1", "deepseek-v4-flash", "ds"],
-                "engine": "strata-dsv41",
-                "port": 10105,
-                "backend_port": 10151,
-                "gpus": [0, 1],
-                "default_profile": "prod",
-                "profiles": {
-                    "prod": {
-                        "desc": "UD-Q8_K_XL, DSpark on, tp 1, 5 experts, 16K prefill chunks, 128K ctx "
-                                "(production 2026-11-23: ~35-41 tok/s code, ~314 tok/s prefill @31K)",
-                        "config": "configs/deepseek/ud-q8.json",
-                    },
-                    "full": {
-                        "desc": "prod with all 6 routed experts (full quality, a little slower)",
-                        "extends": "prod",
-                        "set_args": {"--experts": "6"},
-                    },
-                    "prod-1m": {
-                        "desc": "prod with the full native 1M context (1,048,576; YaRN 64K x16)",
-                        "extends": "prod",
-                        "set_args": {"--max-context": "1048576"},
-                    },
-                },
-            },
-            "glm": {
-                "name": "GLM-5.3-Flash",
-                "model_id": "glm-5.3-flash",
-                "aliases": ["glm-5.3", "glm53", "glm-5.3-flash-maya", "maya"],
-                "engine": "maya",
-                "port": 10120,
-                "backend_port": 10152,
-                "gpus": [0, 1],
-                "default_profile": "maya-m",
-                "profiles": {
-                    "maya-m": {
-                        "desc": "Maya-M (108 GiB) + MAYA_GLM_PCIE_SHARE=0.10, 64K ctx "
-                                "(best lossless: 33-37 cold / 42-44 warm tok/s, 446-559 prefill)",
-                        "config": "configs/glm/maya-m.json",
-                    },
-                    "maya-l": {
-                        "desc": "Maya-L (146 GiB) + PCIE_SHARE=0, higher quality (26 cold / 33 warm tok/s)",
-                        "config": "configs/glm/maya-l.json",
-                    },
-                    "maya-m-fast": {
-                        "desc": "maya-m + MAYA_GLM_ROUTE_AFFINITY=0.2: 48-52 tok/s but LOSSY (answers change)",
-                        "extends": "maya-m",
-                        "env": {"MAYA_GLM_ROUTE_AFFINITY": "0.2"},
-                    },
-                    "maya-m-1m": {
-                        "desc": "maya-m with the full native 1M context (1,048,576; KV streamed from host RAM "
-                                "past the resident cells)",
-                        "extends": "maya-m",
-                        "set_args": {"--max-context": "1048576"},
-                    },
-                },
-            },
-            "flashnext": {
-                "name": "Qwen3.8-Flash-Next",
-                "model_id": "qwen3.8-flash-next",
-                "aliases": ["flashnext", "flash-next", "qwen3.8", "qwen3.8-flash"],
-                "engine": "strata-0220",
-                "port": 10130,
-                "backend_port": 10153,
-                "gpus": [0, 1],
-                "default_profile": "best",
-                "profiles": {
-                    "best": {
-                        "desc": "UD-Q4_K_XL + DFlash2 (spec 6, conf 0.45), GPU1 as NVLink peer expert tier, "
-                                "kv int8, 64K ctx (~95-145 tok/s, ~1.6-1.9K prefill)",
-                        "config": "configs/flashnext/ud-q4_k_xl.json",
-                        # 2 requests at once: the batch slots are carved after the expert cache is sized, which
-                        # left 339 MiB free with the engine's 700 MiB reserve (<512 MiB: driver paging risk).
-                        "set_args": {"--vram-reserve-mib": "1536"},
-                    },
-                },
-            },
-            # The same tuned setup with a longer context window (the model's native context is 256K). Separate
-            # models rather than profiles so a client picks the window by name; they share the GPUs as usual.
-            **{f"flashnext-{k}k": {
-                "name": f"Qwen3.8-Flash-Next {k}K",
-                "model_id": f"qwen3.8-flash-next-{k}k",
-                "aliases": [f"flashnext-{k}k", f"flash-next-{k}k", f"qwen3.8-{k}k"],
-                "engine": "strata-0220",
-                "port": port,
-                "backend_port": bport,
-                "gpus": [0, 1],
-                "default_profile": "best",
-                "profiles": {
-                    "best": {
-                        "desc": f"Flash-Next best with a {k}K context (the KV cache takes VRAM from the expert cache)",
-                        "config": "configs/flashnext/ud-q4_k_xl.json",
-                        # The batch slots of 2 requests at once are carved after the expert cache is sized,
-                        # so keep VRAM back (<512 MiB free risks driver paging): with the engine's 700 MiB
-                        # 128K had 423 MiB free; 256K, at 768, had 37 MiB (~3 GB of slot state at 256K).
-                        "set_args": {"--max-context": str(k * 1024),
-                                     "--vram-reserve-mib": "2048" if k == 256 else "1536"},
-                    },
-                },
-            } for k, port, bport in ((128, 10132, 10154), (256, 10133, 10155))},
-        },
-    }
+def default_registry(path: str = EXAMPLE_REGISTRY) -> dict:
+    """A registry to start from: the example shipped with the code (or another file). Nothing about the box
+    this runs on lives in the code; the site's own registry is MGR_DIR/models.json."""
+    with open(path) as f:
+        reg = json.load(f)
+    reg.pop("_note", None)
+    validate(reg)
+    return reg

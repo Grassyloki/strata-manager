@@ -1,0 +1,28 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Syntax
+        run: python -m py_compile strata_manager.py strata_router.py strata_registry.py tui_lib.py && bash -n api_tester.sh
+      - name: Example registry validates
+        run: python -c "import strata_registry as sr; sr.default_registry()"
+      - name: Unit and router tests (no GPU needed)
+        env:
+          STRATA_MGR_ENV_FILE: /dev/null
+        run: python -m unittest discover -s tests -v

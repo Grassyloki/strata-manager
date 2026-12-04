@@ -1,0 +1,68 @@
+{
+ "exe": "/srv/strata/engines/strata-0222-bin/strata",
+ "cwd": "/srv/strata/engines/strata-v0222/terminal",
+ "tokenizer": "/srv/models/flashnext/packs/ud-q4_k_xl/tokenizer",
+ "model_name": "qwen3.8-flash-next",
+ "host": "127.0.0.1",
+ "port": 10130,
+ "gpu": [
+  0,
+  1
+ ],
+ "args": [
+  "--pack",
+  "/srv/models/flashnext/packs/ud-q4_k_xl",
+  "--native",
+  "/srv/models/flashnext/models/unsloth-q4/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+  "--expert-profile",
+  "/srv/strata/engines/strata-v0222/terminal/data/expert-profile.bin",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "auto",
+  "--max-context",
+  "65536",
+  "--kv",
+  "int8",
+  "--mtp",
+  "/srv/models/flashnext/drafters/mtp/rt",
+  "--peer-device",
+  "1",
+  "--peer-reserve-mib",
+  "1600",
+  "--draft",
+  "dflash2",
+  "--draft-model",
+  "/srv/models/flashnext/drafters/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack",
+  "--spec",
+  "6",
+  "--draft-conf",
+  "0.45",
+  "--lookup-max-t",
+  "8",
+  "--vision"
+ ],
+ "env": {
+  "STRATA_ROUTE_TAIL_SKIP": "0",
+  "STRATA_P2P_DECODE_SCATTER": "1",
+  "STRATA_PF_PEER_STREAM": "0",
+  "STRATA_PEER_HEAD_SPLIT": "1",
+  "STRATA_Q8_INPLACE": "1"
+ },
+ "log": "/srv/models/flashnext/logs/flashnext-best.log",
+ "drafting": "dflash2",
+ "user_args": [
+  "--spec",
+  "6",
+  "--draft-conf",
+  "0.45"
+ ],
+ "vision": {
+  "exe": "/srv/strata/engines/strata-0222-bin/strata-vision",
+  "mmproj": "/srv/models/flashnext/models/unsloth-q4/vision/mmproj-BF16.gguf",
+  "model": "/srv/models/flashnext/models/unsloth-q4/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+  "gpu": false,
+  "max_tokens": 1024,
+  "threads": 16
+ }
+}

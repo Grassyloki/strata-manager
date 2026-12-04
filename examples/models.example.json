@@ -1,0 +1,198 @@
+{
+ "_note": "Example registry: copy to <STRATA_MGR_DIR>/models.json (`strata_manager.py init` does) and edit the engine paths, ports and base configs for your box. Field reference: README.md#the-registry.",
+ "router": {
+  "port": 10100,
+  "host": "0.0.0.0",
+  "default_model": "deepseek",
+  "require_api_key": true,
+  "parallel": 4,
+  "allowed_hosts": []
+ },
+ "engines": {
+  "strata-dsv41": {
+   "desc": "strata-dsv41 (sm_70 build) behind its own serve.server",
+   "python": "/srv/strata/venv/bin/python",
+   "server": [
+    "-m",
+    "serve.server"
+   ],
+   "cwd": "/srv/strata/engines/strata-dsv41",
+   "engine_arg": "strata",
+   "api": "strata",
+   "extra_args": [
+    "--offline"
+   ]
+  },
+  "maya": {
+   "desc": "Project Maya (maya binary) + its serve/server.py",
+   "python": "/srv/strata/venv/bin/python",
+   "server": [
+    "serve/server.py"
+   ],
+   "cwd": "/srv/strata/engines/maya",
+   "engine_arg": "maya",
+   "api": "maya",
+   "parallel_arg": "--parallel",
+   "default_args": {
+    "--kv-streaming": "on"
+   }
+  },
+  "strata-0222": {
+   "desc": "Strata v0.2.22 prebuilt CUDA 12 engine + its terminal server",
+   "python": "/srv/strata/engines/strata-v0222/terminal/.venv/bin/python",
+   "server": [
+    "/srv/strata/engines/strata-v0222/terminal/serve/server.py"
+   ],
+   "cwd": "/srv/strata/engines/strata-v0222/terminal",
+   "engine_arg": "strata",
+   "api": "strata",
+   "default_args": {
+    "--kv-resident": "32768",
+    "--conversation-cache-mib": "65536",
+    "--conversation-cache-slots": "16"
+   }
+  }
+ },
+ "models": {
+  "deepseek": {
+   "name": "DeepSeek-V4.1-Flash",
+   "model_id": "deepseek-v4.1-flash",
+   "aliases": [
+    "dsv41",
+    "deepseek-v4.1",
+    "deepseek-v4-flash",
+    "ds"
+   ],
+   "engine": "strata-dsv41",
+   "port": 10105,
+   "backend_port": 10151,
+   "gpus": [
+    0,
+    1
+   ],
+   "default_profile": "prod",
+   "profiles": {
+    "prod": {
+     "desc": "UD-Q8_K_XL, DSpark on, tp 2 + DS4_FLOW_TP=1 (both PCIe links stream prompts; 2026-11-25: prefill 215-230 @8K / 332-342 @31K vs 154/312 at tp 1, decode ~same), 5 experts, 16K prefill chunks, 128K ctx",
+     "config": "configs/deepseek/ud-q8.json",
+     "set_args": {
+      "--tp": "2"
+     },
+     "env": {
+      "DS4_FLOW_TP": "1"
+     }
+    },
+    "full": {
+     "desc": "prod with all 6 routed experts (full quality, a little slower)",
+     "extends": "prod",
+     "set_args": {
+      "--experts": "6"
+     }
+    },
+    "prod-1m": {
+     "desc": "prod with the full native 1M context (1,048,576; YaRN 64K x16)",
+     "extends": "prod",
+     "set_args": {
+      "--max-context": "1048576"
+     }
+    }
+   }
+  },
+  "glm": {
+   "name": "GLM-5.3-Flash",
+   "model_id": "glm-5.3-flash",
+   "aliases": [
+    "glm-5.3",
+    "glm53",
+    "glm-5.3-flash-maya",
+    "maya"
+   ],
+   "engine": "maya",
+   "port": 10120,
+   "backend_port": 10152,
+   "gpus": [
+    0,
+    1
+   ],
+   "default_profile": "maya-m",
+   "profiles": {
+    "maya-m": {
+     "desc": "Maya-M (108 GiB) + MAYA_GLM_PCIE_SHARE=0.10, 64K ctx, Maya v1.1.81, --prefill 32768 (lab: 33-35 cold / 42-44 warm tok/s; prefill 453 @7.7K, ~780 @29K, ~1000 @57K)",
+     "config": "configs/glm/maya-m.json"
+    },
+    "maya-l": {
+     "desc": "Maya-L (146 GiB) + PCIE_SHARE=0, higher quality (26 cold / 33 warm tok/s)",
+     "config": "configs/glm/maya-l.json"
+    },
+    "maya-m-fast": {
+     "desc": "maya-m + MAYA_GLM_ROUTE_AFFINITY=0.2: 48-52 tok/s but LOSSY (answers change)",
+     "extends": "maya-m",
+     "env": {
+      "MAYA_GLM_ROUTE_AFFINITY": "0.2"
+     }
+    },
+    "maya-m-1m": {
+     "desc": "maya-m with the full native 1M context (1,048,576; KV streamed from host RAM past the resident cells)",
+     "extends": "maya-m",
+     "set_args": {
+      "--max-context": "1048576"
+     }
+    }
+   }
+  },
+  "flashnext": {
+   "name": "Qwen3.8-Flash-Next",
+   "model_id": "qwen3.8-flash-next",
+   "aliases": [
+    "flashnext",
+    "flash-next",
+    "qwen3.8",
+    "qwen3.8-flash"
+   ],
+   "engine": "strata-0222",
+   "port": 10130,
+   "backend_port": 10153,
+   "gpus": [
+    0,
+    1
+   ],
+   "default_profile": "best",
+   "profiles": {
+    "best": {
+     "desc": "UD-Q4_K_XL + DFlash2 (spec 6, conf 0.45), GPU1 as NVLink peer expert tier, kv int8, 64K ctx (~95-145 tok/s, ~1.6-1.9K prefill)",
+     "config": "configs/flashnext/ud-q4_k_xl.json",
+     "set_args": {
+      "--vram-reserve-mib": "1536"
+     }
+    }
+   }
+  },
+  "flashnext-256k": {
+   "name": "Qwen3.8-Flash-Next 256K",
+   "model_id": "qwen3.8-flash-next-256k",
+   "aliases": [
+    "flashnext-256k",
+    "flash-next-256k",
+    "qwen3.8-256k"
+   ],
+   "engine": "strata-0222",
+   "port": 10133,
+   "backend_port": 10155,
+   "gpus": [
+    0,
+    1
+   ],
+   "default_profile": "best",
+   "profiles": {
+    "best": {
+     "desc": "Flash-Next best with a 256K context (the KV cache takes VRAM from the expert cache)",
+     "config": "configs/flashnext/ud-q4_k_xl.json",
+     "set_args": {
+      "--max-context": "262144",
+      "--vram-reserve-mib": "2048"
+     }
+    }
+   }
+  }
+ }
+}

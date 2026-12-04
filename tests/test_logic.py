@@ -54,6 +54,29 @@ class RegistryTests(unittest.TestCase):
     def test_default_registry_validates(self):
         sr.validate(sr.default_registry())
 
+    def test_max_body_validated(self):
+        reg = sr.default_registry()
+        for bad in (0, -1, "256", True, 1e9):
+            reg["router"]["max_body_mib"] = bad
+            with self.assertRaises(sr.RegistryError):
+                sr.validate(reg)
+
+    def test_write_does_not_follow_a_planted_symlink(self):
+        victim = os.path.join(_TMP, "victim")
+        with open(victim, "w") as f:
+            f.write("keep")
+        target = os.path.join(_TMP, "planted.json")
+        for n in range(1, 4096):        # every temp name the old code could have picked
+            try:
+                os.symlink(victim, f"{target}.tmp.{n}")
+            except FileExistsError:
+                pass
+        sr.write_json(target, {"a": 1})
+        sr._write_private(target, "x")
+        with open(victim) as f:
+            self.assertEqual(f.read(), "keep")
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+
     def test_port_clash(self):
         reg = sr.default_registry()
         reg["models"]["glm"]["backend_port"] = reg["models"]["deepseek"]["port"]
@@ -173,7 +196,7 @@ class RouterTests(unittest.TestCase):
                 json.dump({"exe": "/bin/true", "args": ["--max-context", "4096"] if k == "a" else [],
                            "model_name": f"model-{k}", "api": api}, f)
         reg = {"router": {"port": cls.ports["router"], "host": "127.0.0.1", "swap_grace_s": 1, "idle_unload_s": 4,
-                          "queue_timeout_s": 30, "default_model": "a"},
+                          "queue_timeout_s": 30, "default_model": "a", "max_body_mib": 1},
                "engines": {e: {"python": sys.executable, "server": [os.path.join(HERE, "fake_frontend.py")],
                                "engine_arg": "fake", "api": e, "cwd": HERE,
                                **({"parallel_arg": "--parallel"} if e == "maya" else {})}
@@ -394,6 +417,39 @@ class RouterTests(unittest.TestCase):
         ms = self.status()["models"]
         self.assertEqual((ms["a"]["parallel"], ms["b"]["parallel"]), (4, 4))
         self.assertEqual(ms["b"]["parallel_running"], 4)
+
+
+
+
+    def raw(self, port: int, head: str, body: bytes = b"") -> tuple[int, str]:
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+            c.sendall(head.encode() + b"\r\n" + body)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = c.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return int(data.split(b" ", 2)[1]), data.split(b"\r\n\r\n")[0].decode().lower()
+
+    def test_14_no_key_is_refused_before_the_body(self):
+        t0 = time.time()
+        st, head = self.raw(self.ports["router"], "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                                                  "Content-Type: application/json\r\nContent-Length: 50000000000\r\n")
+        self.assertEqual(st, 401)
+        self.assertIn("connection: close", head)
+        self.assertLess(time.time() - t0, 5, "answered without waiting for the 50 GB body")
+
+    def test_15_body_over_the_limit(self):
+        port = self.ports["router"]
+        auth = f"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {self.key}\r\n"
+        st, head = self.raw(port, auth + f"Content-Length: {3 << 20}\r\n")
+        self.assertEqual(st, 413)
+        self.assertIn("connection: close", head)
+        st, _ = self.raw(port, auth + "Transfer-Encoding: chunked\r\n", b"%x\r\n" % (2 << 20))
+        self.assertEqual(st, 413)
+        s, _ = self.chat(port, "model-a", content="x" * 1000)
+        self.assertEqual(s, 200, "a normal request still goes through")
 
 
 if __name__ == "__main__":

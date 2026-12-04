@@ -3,7 +3,7 @@
 # Config stored next to the script as .api_tester.json (hidden dotfile).
 #
 # strata_manager.py seeds the config with the Strata router port (model by
-# name) and every model's own port; the servers take no key. Endpoints you add
+# name) and every model's own port, with the first client API key. Endpoints you add
 # by hand are kept when it re-seeds.
 
 set -uo pipefail
@@ -97,7 +97,7 @@ check_deps() {
 # port and each model's port, read from the manager's registry.
 init_config() {
     if [[ ! -f "$CONFIG_FILE" ]]; then
-        local reg="${STRATA_MGR_DIR:-/mnt/stor1/strata/manager}/models.json"
+        local reg="${STRATA_MGR_DIR:-${STRATA_MGR_ROOT:-/srv/strata}/manager}/models.json"
         (umask 077
          jq '{
             test_prompt: "what is a buffer overflow",
