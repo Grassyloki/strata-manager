@@ -20,17 +20,33 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-_TMP = tempfile.mkdtemp(prefix="strata-mgr-test-")
+# One sandbox a process: run as `tests.test_logic`, this module is imported a second time (as `test_logic`, by
+# test_engines), and a second folder would point the router subprocess away from the registry the tests wrote.
+_TMP = os.environ.get("STRATA_MGR_TEST_SANDBOX") or tempfile.mkdtemp(prefix="strata-mgr-test-")
+os.environ["STRATA_MGR_TEST_SANDBOX"] = _TMP
 os.environ["STRATA_MGR_DIR"] = _TMP
 os.environ["STRATA_MGR_LOG_DIR"] = os.path.join(_TMP, "logs")
 os.environ["STRATA_MGR_USER"] = "root" if os.geteuid() == 0 else os.environ.get("USER", "")
 import strata_registry as sr  # noqa: E402
 
 
+def free_ports(n: int) -> list[int]:
+    """n distinct free ports: every socket stays bound until all are chosen (one at a time, the kernel can
+    hand the same port out twice, and a fake frontend that cannot bind exits: a 503 in the first test)."""
+    socks = []
+    try:
+        for _ in range(n):
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            socks.append(s)
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return free_ports(1)[0]
 
 
 class RegistryTests(unittest.TestCase):
@@ -189,8 +205,7 @@ class RouterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.makedirs(sr.CONFIG_DIR, exist_ok=True)
-        cls.ports = {"router": free_port(), "a": free_port(), "b": free_port(), "a_be": free_port(),
-                     "b_be": free_port()}
+        cls.ports = dict(zip(("router", "a", "b", "a_be", "b_be"), free_ports(5)))
         for k, api in (("a", "strata"), ("b", "maya")):
             with open(os.path.join(sr.CONFIG_DIR, f"{k}.json"), "w") as f:
                 json.dump({"exe": "/bin/true", "args": ["--max-context", "4096"] if k == "a" else [],
@@ -208,8 +223,9 @@ class RouterTests(unittest.TestCase):
                                            "q": {"extends": "p", "set_args": {"--x": "1"}}}}
                           for k, api in (("a", "strata"), ("b", "maya"))}}
         sr.save_registry(reg)
+        cls.router_out = open(os.path.join(_TMP, "router-test.out"), "w")
         cls.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "strata_router.py")],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                    stdout=cls.router_out, stderr=subprocess.STDOUT)
         deadline = time.time() + 20
         while time.time() < deadline:
             try:
@@ -225,6 +241,12 @@ class RouterTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.proc.terminate()
         cls.proc.wait(30)
+        cls.router_out.close()
+        if os.environ.get("STRATA_TEST_SHOW_ROUTER_LOG") or os.environ.get("CI"):
+            for path in (cls.router_out.name, os.path.join(sr.LOG_DIR, "router.log")):
+                if os.path.exists(path):
+                    with open(path, errors="replace") as f:
+                        sys.stderr.write(f"\n--- {path} (last 60 lines) ---\n" + "".join(f.readlines()[-60:]))
 
     @classmethod
     def status(cls):

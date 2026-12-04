@@ -55,7 +55,8 @@
       "-G",
       "Ninja",
       "-DCMAKE_BUILD_TYPE=Release",
-      "-DCMAKE_CUDA_ARCHITECTURES=70"
+      "-DCMAKE_CUDA_ARCHITECTURES=70",
+      "-DMAYA_ENABLE_CUDA=ON"
      ],
      [
       "cmake",

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- TUI: staging an engine asks first (a stray Enter on the Engines screen used
+  to start a download and build).
+- Example registry: Project Maya's configure step names `-DMAYA_ENABLE_CUDA=ON`
+  (without it the fresh build has no `maya` target); README says why build
+  steps must repeat the running build's options.
+- Tests: the router test ports are chosen together, so none can be handed out
+  twice (a fake frontend that could not bind made the first router test get a
+  503 on CI); one sandbox a process whichever way the tests are run; the
+  router's own output is kept and shown on CI.
+
 ## 1.2.0 (2026-12-03)
 
 - **Engine versions and updates** (`engines`, TUI "Engines: versions and

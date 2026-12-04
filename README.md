@@ -145,7 +145,7 @@ The `source` block:
   "dir": "strata-v{nodots}",
   "assets": [{"pattern": "strata-engine-*-linux-x86_64-cuda-cuda12.tar.gz", "dir": "strata-{nodots}-bin"}],
   "venv": "terminal/requirements.txt",
-  "build": [["cmake", "-S", ".", "-B", "build", "-G", "Ninja"], ["cmake", "--build", "build", "--target", "maya"]],
+  "build": [["cmake", "-S", ".", "-B", "build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"], ["cmake", "--build", "build"]],
   "carry_patches": true,
   "hold": "why this one waits for a lab A/B"
 }
@@ -153,7 +153,11 @@ The `source` block:
 
 `checkout` defaults to the git top folder of the engine's `cwd`; `{tag}`,
 `{ver}` and `{nodots}` stand for `v0.2.22`, `0.2.22` and `0222`. A held
-engine is listed as `held` and staged only with `--force`. Unauthenticated
+engine is listed as `held` and staged only with `--force`. The `build`
+steps run on a fresh checkout with an empty build folder, so the configure
+step must name every option the running build was made with (look in its
+`build/CMakeCache.txt`): Project Maya, for one, builds no GPU engine without
+`-DMAYA_ENABLE_CUDA=ON`. Unauthenticated
 GitHub API calls are limited to 60 an hour; `STRATA_MGR_GITHUB_TOKEN` in
 `local.env` raises that.
 
