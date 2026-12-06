@@ -1605,6 +1605,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             router.op_load(b)
             return self._send_json(200, {"status": "loaded", "model": b.key})
         loads = self.command in ("POST", "PUT", "PATCH") and path not in NONLOAD_POST
+        if not loads and not router.proc_alive(b) and b.enabled and router.lazy(b):
+            # Its frontend may be starting (the router's own startup, a restart): wait for that to finish.
+            if b.plock.acquire(timeout=30):
+                b.plock.release()
         if not loads and not router.proc_alive(b):
             # Maya starts by loading, so its frontend is only up once it has been used.
             if path in ("/health", "/v1/health"):
@@ -1721,21 +1725,28 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
-    router.start_listeners()
-    for b in router.backends.values():
-        if b.enabled and router.lazy(b):
-            # The ports are open already: a request may have started this frontend for its load. Without the
-            # lock and the check, two frontends started; the second could not bind, exited, and that request got
-            # a 503 while the first ran on unowned (CI run 47241360344).
-            with b.plock:
-                if router.proc_alive(b):
-                    continue
-                try:
+    # The frontends to start are locked before the ports open. A request that arrives first then waits for its
+    # frontend: a load does not start a second one (two started, the second could not bind and that request got
+    # a 503: CI run 47241360344), and a GET does not see "not loaded" while it starts (CI run 47247459826).
+    starting = [b for b in router.backends.values() if b.enabled and router.lazy(b)]
+    for b in starting:
+        b.plock.acquire()
+    try:
+        router.start_listeners()
+        while starting:
+            b = starting.pop(0)
+            try:
+                if not router.proc_alive(b):
                     router.spawn(b)
                     b.state = "idle"
-                except Exception as e:  # noqa: BLE001
-                    b.error = str(e)
-                    log(f"{b.key}: cannot start: {e}")
+            except Exception as e:  # noqa: BLE001
+                b.error = str(e)
+                log(f"{b.key}: cannot start: {e}")
+            finally:
+                b.plock.release()
+    finally:
+        for b in starting:
+            b.plock.release()
     router.save_state()
     for k in getattr(router, "_boot_preload", []) or []:
         if k in router.backends:

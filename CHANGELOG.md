@@ -8,6 +8,13 @@
   bind, exited, and the request got a 503 while the first frontend ran on with
   nobody owning it. The startup now takes the lock and skips a frontend that
   is already running.
+- **Router: no "not loaded" 503 while a frontend starts.** A GET on a model's
+  port (`/v1/status`, `/metrics`...) that came in after the ports opened but
+  before the router had started that model's frontend got the 503 "not
+  loaded" page. The startup now locks the frontends before it opens the ports.
+  A request that finds a lazy frontend down waits for a start or restart in
+  progress (up to 30 s) before it answers (CI run 47247459826,
+  `test_10_keys_live_and_swapped`).
 - Engines: an engine whose models were promoted to its staged successor shows
   as `replaced` (the rollback target), no longer as `staged` with a promote hint.
 - TUI: staging an engine asks first (a stray Enter on the Engines screen used
