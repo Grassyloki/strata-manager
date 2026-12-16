@@ -140,6 +140,11 @@ class StageTests(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
+        for f in ("eng-base-110.json",):          # a promotion's config: the next test must write its own
+            try:
+                os.remove(os.path.join(sr.CONFIG_DIR, f))
+            except OSError:
+                pass
 
     def test_report_flags_an_update(self):
         rows = se.report(self.reg, {"o/r": {"tag": "v1.1.0"}})
@@ -187,6 +192,25 @@ class StageTests(unittest.TestCase):
         self.assertEqual(states["e"], "staged", "rolled back: the staged one waits again")
         self.assertEqual(reg["models"]["m"]["profiles"]["p"]["config"], "configs/eng-base.json")
         self.assertNotIn(se.PREV_KEY, reg["models"]["m"])
+
+    def test_remove_and_prune(self):
+        quiet = lambda *a, **k: None  # noqa: E731
+        se.stage(self.reg, "e", to="v1.1.0", log=quiet, fetch_release=lambda t: self.release)
+        reg = sr.load_registry()
+        se.promote(reg, "e", "e-110", log=quiet)
+        reg = sr.load_registry()
+        self.assertEqual(se.unused(reg), [], "e is the rollback target, e-110 runs m")
+        with self.assertRaises(se.EngineError):
+            se.remove(reg, ["e"], log=quiet)
+        se.rollback(reg, ["m"], log=quiet)
+        reg = sr.load_registry()
+        self.assertEqual(se.unused(reg), ["e-110"])
+        said = []
+        self.assertEqual(se.remove(reg, se.unused(reg), log=said.append), ["e-110"])
+        self.assertNotIn("e-110", sr.load_registry()["engines"])
+        self.assertIn(os.path.join(self.eng, "eng-v110"), said[0], "it says which folders stay on disk")
+        self.assertTrue(os.path.isdir(os.path.join(self.eng, "eng-v110")), "the folders do stay")
+        self.assertIn("e-110", json.load(open(sr.history()[0]))["engines"], "the history has it")
 
     def test_promote_refuses_missing_files(self):
         quiet = lambda *a, **k: None  # noqa: E731

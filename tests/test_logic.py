@@ -188,6 +188,118 @@ class RegistryTests(unittest.TestCase):
                 sr.validate(reg)
 
 
+    def test_profile_names_ports_and_quant(self):
+        reg = sr.default_registry()
+        m = reg["models"]["deepseek"]
+        m["profiles"]["big"] = {"extends": m["default_profile"], "names": ["deepseek-1m", "ds-1m"], "port": 10199,
+                                "set_args": {"--max-context": "1048576"}}
+        sr.validate(reg)
+        self.assertEqual(sr.find_target(reg, "DS-1M"), ("deepseek", "big"))
+        self.assertEqual(sr.find_target(reg, "deepseek-v4.1-flash"), ("deepseek", None))
+        self.assertEqual(sr.find_model(reg, "deepseek-1m"), "deepseek")
+        self.assertEqual(sr.request_name("deepseek", m, "big"), "deepseek-1m")
+        self.assertEqual(sr.request_name("deepseek", m, m["default_profile"]), "deepseek-v4.1-flash")
+        for bad in ({"names": ["glm-5.3-flash"]},                       # another model's name
+                    {"port": reg["models"]["glm"]["port"]},             # another model's port
+                    {"names": "deepseek-1m"}, {"quant": 8}):
+            r2 = json.loads(json.dumps(reg))
+            r2["models"]["glm"]["profiles"]["x"] = {"extends": r2["models"]["glm"]["default_profile"], **bad}
+            with self.assertRaises(sr.RegistryError, msg=str(bad)):
+                sr.validate(r2)
+        r2 = json.loads(json.dumps(reg))
+        r2["models"]["glm"]["profiles"]["x"] = {"extends": r2["models"]["glm"]["default_profile"], "names": ["ds-1m"]}
+        with self.assertRaises(sr.RegistryError):
+            sr.validate(r2)
+
+    def test_quant(self):
+        self.assertEqual([sr.quant_of(p) for p in ("/p/dsv41-ud-q8_k_xl", "/m/X-UD-Q4_K_XL-00001-of-00004.gguf",
+                                                   "/p/atomic-1214-iq3xxs", "/m/Q4_K_M/x-Q4_K_M.gguf", "/m/a-BF16.gguf",
+                                                   "/p/Maya-M/pack", "/m/qwen3.8-flash")],
+                         ["UD-Q8_K_XL", "UD-Q4_K_XL", "IQ3_XXS", "Q4_K_M", "BF16", "", ""])
+        a, b = (os.path.join(_TMP, f"q-{n}.json") for n in "ab")
+        with open(a, "w") as f:
+            json.dump({"args": ["--pack", "/p/x-ud-q8_k_xl", "--draft-model", "/d/small-q4_0.pack"]}, f)
+        with open(b, "w") as f:
+            json.dump({"args": ["--glm-pack", "/p/Maya-L/pack"]}, f)
+        reg = {"router": {}, "engines": {"e": {"python": "p", "server": "s", "engine_arg": "x"}},
+               "models": {"k": {"engine": "e", "port": 2200, "backend_port": 2201, "default_profile": "a",
+                                "profiles": {"a": {"config": a},
+                                             "a1m": {"extends": "a", "set_args": {"--max-context": "1048576"}},
+                                             "b": {"config": b, "quant": "Maya-L"},
+                                             "b2": {"extends": "b", "config": a}}}}}
+        sr.validate(reg)
+        self.assertEqual([sr.profile_quant(reg, "k", p) for p in ("a", "a1m", "b", "b2")],
+                         ["UD-Q8_K_XL", "UD-Q8_K_XL", "Maya-L", "UD-Q8_K_XL"],
+                         "the model file, not the drafter; another base config drops an inherited quant")
+        self.assertEqual(sr.profile_context(reg, "k", "a1m"), 1048576)
+
+    def test_weights(self):
+        self.assertEqual([sr.weights_of(p) for p in ("/m/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+                                                     "/m/Swift-1.5-Qwen3.8-Flash-Next-Q4_K_M.gguf", "/p/pack")],
+                         ["Qwen3.8-Flash-Next", "Swift-1.5-Qwen3.8-Flash-Next", ""])
+        a, b = (os.path.join(_TMP, f"w-{n}.json") for n in "ab")
+        with open(a, "w") as f:
+            json.dump({"model_name": "catalog-name", "args": ["--pack", "/p/x", "--native", "/m/Real-Model-Q8_0.gguf"]}, f)
+        with open(b, "w") as f:
+            json.dump({"model_name": "catalog-name", "args": ["--pack", "/p/dsv41-1214-ud-q8_k_xl"]}, f)
+        reg = {"router": {}, "engines": {"e": {"python": "p", "server": "s", "engine_arg": "x"}},
+               "models": {"k": {"engine": "e", "port": 2300, "backend_port": 2301, "default_profile": "a",
+                                "profiles": {"a": {"config": a}, "b": {"config": b},
+                                             "c": {"config": b, "weights": "deepseek-v4.1f-1214"},
+                                             "c1m": {"extends": "c", "set_args": {"--max-context": "1048576"}},
+                                             "d": {"extends": "c", "config": a}}}}}
+        sr.validate(reg)
+        self.assertEqual([sr.profile_weights(reg, "k", p) for p in ("a", "b", "c", "c1m", "d")],
+                         ["Real-Model", "catalog-name", "deepseek-v4.1f-1214", "deepseek-v4.1f-1214", "Real-Model"],
+                         "the GGUF's name, else model_name; inherited unless the profile has its own config")
+
+    def test_history(self):
+        path = os.path.join(_TMP, "hist", "models.json")
+        reg = sr.default_registry()
+        sr.save_registry(reg, path)
+        self.assertEqual(sr.history(path), [], "nothing replaced yet")
+        reg["router"]["parallel"] = 3
+        sr.save_registry(reg, path)
+        sr.save_registry(reg, path)
+        self.assertEqual(len(sr.history(path)), 1, "an unchanged save keeps no copy")
+        reg["router"]["parallel"] = 2
+        sr.save_registry(reg, path)
+        kept = sr.history(path)
+        self.assertEqual([sr.read_json(p)["router"]["parallel"] for p in kept], [3, 4], "newest first")
+        old, sr.HISTORY_KEEP = sr.HISTORY_KEEP, 2
+        try:
+            for n in (5, 6, 7):
+                reg["router"]["parallel"] = n
+                sr.save_registry(reg, path)
+        finally:
+            sr.HISTORY_KEEP = old
+        self.assertEqual([sr.read_json(p)["router"]["parallel"] for p in sr.history(path)], [6, 5])
+
+
+class CliTests(unittest.TestCase):
+    """The TUI runs every action through the command line's parser: each argv it builds must parse."""
+
+    def test_tui_argv_parse(self):
+        import strata_manager as sm
+        p = sm._parser()
+        for argv in (["load", "m"], ["unload"], ["stop", "m"], ["start", "m", "--profile", "p"],
+                     ["restart", "m", "--profile", "p"], ["parallel", "--default", "3"], ["parallel", "m", "2", "--now"],
+                     ["keepalive", "m", "--off"], ["hold", "--off"], ["hold", "--for", "2h", "--reason=-lab, 2h"],
+                     ["test", "m"], ["benchmark", "m", "--profile=p", "--prompt-tokens", "32000",
+                                     "--concurrency", "1", "--concurrency", "2"],
+                     ["settings", "m", "--profile", "p"], ["profiles", "m"], ["profiles", "m", "--default", "p"],
+                     ["profiles", "m", "--edit"], ["groups", "save", "1", "--name=-x"], ["groups", "restore", "1"],
+                     ["autostart", "set", "1"], ["groups", "clear", "1"], ["router", "install"],
+                     ["apikey", "new", "--", "-odd name"], ["apikey", "rename", "--", "a", "b"], ["tokens", "--poll"],
+                     ["doctor"], ["history"], ["history", "restore", "2"], ["engines", "prune"],
+                     ["engines", "remove", "a", "b"]):
+            a = p.parse_args(argv)
+            self.assertTrue(callable(a.fn), argv)
+        a = p.parse_args(["benchmark", "m"])
+        self.assertEqual((a.cold, a.prompt_size, a.concurrency), (1, 8000, []), "defaults come from the parser")
+        self.assertEqual(p.parse_args(["apikey", "new", "--", "-odd name"]).name, "-odd name")
+
+
 class TokenBookTests(unittest.TestCase):
     def test_identity(self):
         import strata_router as rt
@@ -205,11 +317,13 @@ class RouterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.makedirs(sr.CONFIG_DIR, exist_ok=True)
-        cls.ports = dict(zip(("router", "a", "b", "a_be", "b_be"), free_ports(5)))
+        cls.ports = dict(zip(("router", "a", "b", "a_be", "b_be", "a_big"), free_ports(6)))
         for k, api in (("a", "strata"), ("b", "maya")):
             with open(os.path.join(sr.CONFIG_DIR, f"{k}.json"), "w") as f:
                 json.dump({"exe": "/bin/true", "args": ["--max-context", "4096"] if k == "a" else [],
                            "model_name": f"model-{k}", "api": api}, f)
+        with open(os.path.join(sr.CONFIG_DIR, "a-big.json"), "w") as f:     # a's "big" profile, its own name
+            json.dump({"exe": "/bin/true", "args": ["--max-context", "8192"], "model_name": "model-a-big"}, f)
         reg = {"router": {"port": cls.ports["router"], "host": "127.0.0.1", "swap_grace_s": 1, "idle_unload_s": 4,
                           "queue_timeout_s": 30, "default_model": "a", "max_body_mib": 1},
                "engines": {e: {"python": sys.executable, "server": [os.path.join(HERE, "fake_frontend.py")],
@@ -222,6 +336,8 @@ class RouterTests(unittest.TestCase):
                               "profiles": {"p": {"config": f"configs/{k}.json"},
                                            "q": {"extends": "p", "set_args": {"--x": "1"}}}}
                           for k, api in (("a", "strata"), ("b", "maya"))}}
+        reg["models"]["a"]["profiles"]["big"] = {"config": "configs/a-big.json", "names": ["model-a-big"],
+                                                 "port": cls.ports["a_big"], "quant": "Q8_0"}
         sr.save_registry(reg)
         cls.router_out = open(os.path.join(_TMP, "router-test.out"), "w")
         cls.proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "strata_router.py")],
@@ -472,6 +588,66 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(st, 413)
         s, _ = self.chat(port, "model-a", content="x" * 1000)
         self.assertEqual(s, 200, "a normal request still goes through")
+
+    def test_16_reload_removes_a_loaded_model(self):
+        # Regression (2026-12-07): removing a model from the registry while it was enabled and loaded made
+        # reload raise KeyError half-way through, and every later status call failed the same way.
+        p, pbe = free_ports(2)
+        reg = sr.load_registry()
+        reg["models"]["c"] = {**reg["models"]["a"], "name": "Model C", "model_id": "model-c",
+                              "port": p, "backend_port": pbe,
+                              "profiles": {k: v for k, v in reg["models"]["a"]["profiles"].items() if k != "big"}}
+        sr.save_registry(reg)
+        s, _ = self.ctl("reload")
+        self.assertEqual(s, 200)
+        self.ctl("enable", model="c")
+        s, d = self.chat(p)
+        self.assertEqual(s, 200)
+        self.assertEqual(self.status()["router"]["owner"], "c")
+        del reg["models"]["c"]
+        sr.save_registry(reg)
+        s, _ = self.ctl("reload")
+        self.assertEqual(s, 200)
+        st = self.status()
+        self.assertNotIn("c", st["models"])
+        self.assertNotEqual(st["router"]["owner"], "c")
+        s, _ = self.chat(self.ports["a"])
+        self.assertEqual(s, 200, "the others still serve")
+
+    def test_17_profiles_by_name_and_port(self):
+        s, d = self.chat(self.ports["router"], "model-a-big")
+        self.assertEqual((s, d["model"]), (200, "model-a-big"))
+        st = self.status()["models"]["a"]
+        self.assertEqual(st["running_profile"], "big")
+        self.assertNotEqual(st["profile"], "big", "a request's profile does not change the model's own")
+        self.assertEqual(st["profile_ports"], {"big": self.ports["a_big"]})
+        self.assertEqual(self.chat(self.ports["router"], "model-a")[1]["model"], "model-a",
+                         "the model's own name: back to its own profile")
+        self.assertEqual(self.chat(self.ports["a_big"])[1]["model"], "model-a-big", "the profile's port: any name")
+        self.assertEqual(self.chat(self.ports["a"], "model-a-big")[1]["model"], "model-a-big",
+                         "the model's port, naming the profile")
+        self.assertEqual(self.chat(self.ports["router"], "")[1]["model"], "model-a-big",
+                         "no name: the loaded model as it runs")
+        self.assertEqual(self.status()["models"]["a"]["profile"], st["profile"])
+        # a running request on one profile finishes before the other profile is switched in
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=self.chat(self.ports["a_big"], content="slow")))
+        t.start()
+        time.sleep(0.5)
+        t0 = time.time()
+        s, d = self.chat(self.ports["a"])
+        t.join()
+        self.assertEqual((out["r"][0], out["r"][1]["model"]), (200, "model-a-big"))
+        self.assertEqual((s, d["model"]), (200, "model-a"))
+        self.assertGreater(time.time() - t0, 1.0, "the switch waited for the running turn")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.ports['router']}/v1/models",
+                                     headers={"Authorization": f"Bearer {self.key}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            by = {m["id"]: m for m in json.loads(r.read())["data"]}
+        big = by["model-a-big"]
+        self.assertEqual((big["context_length"], big["quant"], big["weights"], big["port"], big["profile"]),
+                         (8192, "Q8_0", "model-a-big", self.ports["a_big"], "big"))
+        self.assertEqual(by["model-a"]["context_length"], 4096)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,6 @@ import os
 import pwd
 import re
 import shlex
-import statistics
 import shutil
 import socket
 import subprocess
@@ -53,21 +52,6 @@ UNIT_NAME = "strata-router.service"
 UNIT_FILE = f"/etc/systemd/system/{UNIT_NAME}"
 API_TESTER = os.path.join(HERE, "api_tester.sh")
 API_TESTER_CFG = os.path.join(HERE, ".api_tester.json")
-
-TEST_PROMPT = "Briefly explain what a buffer overflow is."
-# The lab benches' prompts and settings (temperature 0, thinking off), so the numbers compare with
-# the engines' own lab benchmark scripts.
-BENCH_PROMPTS = {
-    "code": "Write a Python module implementing an LRU cache with TTL expiry, thread safety, and a decorator form. "
-            "Include type hints and docstrings.",
-    "chat": "Explain, in a few paragraphs, why the sky looks blue at noon and red at sunset.",
-    "agent": "You are refactoring a repo. List step by step the shell commands and file edits you would make to "
-             "rename the package `foo_utils` to `foo_core` across a Python project with tests, CI config and docs.",
-}
-NO_THINK = {"temperature": 0, "reasoning_effort": "none",
-            "chat_template_kwargs": {"thinking_mode": "chat", "enable_thinking": False}}
-BENCH_RUNS, BENCH_WARMUP, BENCH_MAX_TOKENS, BENCH_WINDOW = 2, 1, 400, 5.0
-STEADY_MIN_TOKENS, STEADY_MIN_SPAN = 16, 0.25
 
 _C_GREEN, _C_YELLOW, _C_DIM, _C_CYAN, _C_RED = tui.C_GREEN, tui.C_YELLOW, tui.C_DIM, tui.C_CYAN, tui.C_RED
 _ANSI = {_C_GREEN: "32", _C_YELLOW: "33;1", _C_DIM: "2", _C_CYAN: "36", _C_RED: "31;1"}
@@ -123,6 +107,37 @@ def _model_key(reg: dict, name: str) -> str:
     if key is None:
         _die(f"no model {name!r}; known: {', '.join(reg['models'])}")
     return key
+
+
+def _target(reg: dict, name: str) -> tuple[str, str | None]:
+    """(model key, profile) for a model name, or a profile's own name; dies when it names nothing."""
+    hit = sr.find_target(reg, name)
+    if hit is None:
+        _die(f"no model {name!r}; known: {', '.join(reg['models'])}")
+    return hit
+
+
+def _profile_lines(reg: dict, key: str) -> dict[str, str]:
+    """The model's profiles as pickers and lists show them, in columns: name, the model it runs, quant, context,
+    its own port and name, description."""
+    m = reg["models"][key]
+    rows = {}
+    for pn, p in m["profiles"].items():
+        ctx = sr.profile_context(reg, key, pn)
+        own = " ".join(x for x in (f":{p['port']}" if p.get("port") else "", (sr.profile_names(m, pn) or [""])[0]) if x)
+        rows[pn] = [pn, sr.profile_weights(reg, key, pn) or "?", sr.profile_quant(reg, key, pn) or "?",
+                    _ctx_label(ctx) if ctx else "", f"[{own}]" if own else "", sr.effective_profile(m, pn)["desc"]]
+    w = [max((len(r[i]) for r in rows.values()), default=0) for i in range(5)]
+    return {pn: (f"{r[0]:<{w[0]}}  {r[1]:<{w[1]}}  {r[2]:<{w[2]}}  {r[3]:>{w[3]}}  "
+                 + (f"{r[4]:<{w[4]}}  " if w[4] else "") + r[5]).rstrip()
+            for pn, r in rows.items()}
+
+
+def _ctx_label(n: int) -> str:
+    """A context length: 64K for 65536, 1M for 1048576."""
+    if n % (1 << 20) == 0:
+        return f"{n >> 20}M"
+    return f"{n >> 10}K" if n % 1024 == 0 else str(n)
 
 
 def _chown_run_user(path: str) -> None:
@@ -815,6 +830,12 @@ def _at_once(m: dict) -> str:
     return out
 
 
+def _profile_cell(m: dict) -> str:
+    """The model's profile, and the one its frontend runs when a request picked another."""
+    run = m.get("running_profile")
+    return m["profile"] if not run or run == m["profile"] else f"{run} (set: {m['profile']})"
+
+
 def _model_line(k: str, m: dict) -> str:
     bits = [f"{m['state']:<11}", _at_once(m)]
     if m["pinned"]:
@@ -848,7 +869,6 @@ def _engine_update_line() -> str:
 
 def cmd_status(args):
     st = _status()
-    reg = _reg()
     a, e = _unit_state()
     if st is None:
         print(f"  Router: NOT RUNNING ({UNIT_NAME}: {a}, {e})")
@@ -865,7 +885,9 @@ def cmd_status(args):
     print()
     for k, m in st["models"].items():
         print(f"  {'●' if m['state'] == 'loaded' else '○'} {m['name']:<25} :{m['port']:<6} "
-              f"{m['profile']:<12} {_model_line(k, m)}")
+              f"{_profile_cell(m):<12} {_model_line(k, m)}")
+        for pn, port in (m.get("profile_ports") or {}).items():
+            print(f"  {'':<27} :{port:<6} {pn}")
         if args.verbose:
             print(f"      names: {', '.join(m['names'])}   backend :{m['backend_port']}  pid {m['pid'] or '-'}  "
                   f"requests {m['requests']}")
@@ -900,11 +922,10 @@ def cmd_list(args):
         print(f"  {k:<10} {m.get('name', k):<25} :{m['port']}  engine {m['engine']} ({e.get('api', 'strata')})  "
               f"{live.get('state', '?')}")
         print(f"             names: {', '.join(sr.model_names(k, m))}")
-        for pn in m["profiles"]:
-            eff = sr.effective_profile(m, pn)
+        for pn, line in _profile_lines(reg, k).items():
             mark = "*" if pn == live.get("profile", m["default_profile"]) else " "
-            dflt = " (default)" if pn == m["default_profile"] else ""
-            print(f"           {mark} {pn:<12}{dflt:<10} {eff['desc'][:110]}")
+            dflt = "default" if pn == m["default_profile"] else ""
+            print(f"           {mark} {dflt:<7} {line[:160]}")
         print()
 
 
@@ -974,16 +995,17 @@ def cmd_restart(args):
 
 def cmd_load(args):
     reg = _reg()
-    key = _model_key(reg, args.model)
+    key, named = _target(reg, args.model)
     _need_router()
     if args.profile:
         cur = (_status() or {}).get("models", {}).get(key, {}).get("profile")
         if cur != args.profile:
             _ctl("restart", model=key, profile=args.profile)
     t0 = time.time()
-    print(f"  loading {key} (unloads the current owner after its running turn; waits for free GPUs)...")
-    _ctl("load", model=key, wait=not args.no_wait)
-    print(f"  {key}: " + ("loading in the background" if args.no_wait else f"loaded in {time.time() - t0:.0f}s"))
+    what = f"{key} ({named})" if named and not args.profile else key
+    print(f"  loading {what} (unloads the current owner after its running turn; waits for free GPUs)...")
+    _ctl("load", model=key, wait=not args.no_wait, **({"profile": named} if named and not args.profile else {}))
+    print(f"  {what}: " + ("loading in the background" if args.no_wait else f"loaded in {time.time() - t0:.0f}s"))
 
 
 def cmd_unload(args):
@@ -1033,14 +1055,21 @@ def cmd_profiles(args):
     m = reg["models"][key]
     if args.edit:
         editor = os.environ.get("EDITOR") or shutil.which("nano") or "vi"
-        before = json.dumps(reg, sort_keys=True)
+        with open(sr.REGISTRY_FILE) as f:
+            before = f.read()
         subprocess.call([editor, sr.REGISTRY_FILE])
+        with open(sr.REGISTRY_FILE) as f:
+            after = f.read()
+        if after == before:
+            return
+        sr.keep_history(sr.REGISTRY_FILE, after, old=before)
         try:
             sr.load_registry()
         except sr.RegistryError as e:
-            print(f"  the registry no longer validates: {e}\n  (fix it and run `strata_manager.py reload`)")
+            print(f"  the registry no longer validates: {e}\n  (fix it and run `strata_manager.py reload`, "
+                  "or `history restore 1` for the version before this edit)")
             return
-        if json.dumps(sr.load_registry(), sort_keys=True) != before and _status():
+        if _status():
             print("  " + "; ".join(_ctl("reload").get("notes") or ["registry reloaded"]))
         return
     if args.add:
@@ -1093,7 +1122,11 @@ def cmd_profiles(args):
     for pn, p in m["profiles"].items():
         eff = sr.effective_profile(m, pn)
         mark = "*" if pn == st.get("profile") else " "
-        print(f"  {mark} {pn}")
+        ctx = sr.profile_context(reg, key, pn)
+        print(f"  {mark} {pn}   {sr.profile_weights(reg, key, pn) or 'model ?'} {sr.profile_quant(reg, key, pn) or 'quant ?'}"
+              + (f", {_ctx_label(ctx)} context" if ctx else "")
+              + (f", port :{p['port']}" if p.get("port") else "")
+              + (f", names {', '.join(p['names'])}" if p.get("names") else ""))
         print(f"      {eff['desc']}")
         base = f"extends {p['extends']}" if p.get("extends") else f"config {p.get('config')}"
         extra = []
@@ -1125,7 +1158,12 @@ def cmd_settings(args):
         return
     eff = sr.effective_profile(m, prof)
     print(f"  {m.get('name', key)}  [{prof}]  {eff['desc']}\n")
+    pnames = sr.profile_names(m, prof)
     print(f"  public      :{m['port']} (and :{_router_port(reg)} as {', '.join(sr.model_names(key, m)[:3])})")
+    if pnames or m["profiles"][prof].get("port"):
+        print("  this profile" + (f" :{m['profiles'][prof]['port']}" if m["profiles"][prof].get("port") else "")
+              + (f" (and :{_router_port(reg)} as {', '.join(pnames)})" if pnames else ""))
+    print(f"  model       {sr.profile_weights(reg, key, prof) or '?'}  {sr.profile_quant(reg, key, prof) or '?'}")
     print(f"  frontend    127.0.0.1:{m['backend_port']}  engine {m['engine']} ({e.get('api')})  cwd {e.get('cwd')}")
     print(f"  idle unload {sr.idle_unload_for(reg, key, prof):.0f}s   GPUs {m.get('gpus')}")
     print(f"  base config {sr.resolve(eff['config'])}")
@@ -1338,330 +1376,6 @@ def cmd_autostart(args):
 
 
 # =============================================================================
-# TEST / BENCHMARK
-# =============================================================================
-def _stream_chat(port: int, model: str, prompt: str, max_tokens: int, timeout: float = 3600,
-                 extra: dict | None = None) -> dict:
-    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
-                       "max_tokens": max_tokens, "stream": True,
-                       "stream_options": {"include_usage": True}, **(extra or {})}).encode()
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
-                                 headers={"Content-Type": "application/json", **_api_headers()})
-    start = time.monotonic()
-    times, text, think, usage = [], [], [], {}
-    try:
-        r = urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        try:
-            msg = json.loads(e.read()).get("error", {}).get("message")
-        except ValueError:
-            msg = e.reason
-        raise RuntimeError(f"HTTP {e.code}: {msg}")
-    with r:
-        for raw in r:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            pl = line[5:].strip()
-            if pl == "[DONE]":
-                break
-            try:
-                obj = json.loads(pl)
-            except json.JSONDecodeError:
-                continue
-            if obj.get("usage"):
-                usage = obj["usage"]
-            for ch in obj.get("choices", []):
-                d = ch.get("delta") or {}
-                if d.get("content") or d.get("reasoning_content"):
-                    times.append(time.monotonic())
-                    if d.get("content"):
-                        text.append(d["content"])
-                    if d.get("reasoning_content"):
-                        think.append(d["reasoning_content"])
-    return {"times": times, "start": start, "ttft": (times[0] - start) if times else 0.0,
-            "text": "".join(text), "reasoning": "".join(think), "usage": usage}
-
-
-def _steady_tps(t: list[float], window: float = BENCH_WINDOW) -> float:
-    n = len(t)
-    span_all = t[-1] - t[0] if n >= 2 else 0.0
-    if n < STEADY_MIN_TOKENS or span_all < STEADY_MIN_SPAN:
-        return 0.0
-    if span_all < window:
-        return (n - 1) / span_all
-    best, left = 0.0, 0
-    for right in range(1, n):
-        while t[right] - t[left] > window:
-            left += 1
-        span = t[right] - t[left]
-        if span >= window * 0.8:
-            best = max(best, (right - left) / span)
-    return best or (n - 1) / span_all
-
-
-def _decode_tps(res: dict) -> float:
-    """Generated tokens per second after the first token: the usage count when the server reports one
-    (a chunk can carry several tokens with speculative decoding), else the streamed chunks."""
-    t = res["times"]
-    if len(t) < 2:
-        return 0.0
-    n = int((res.get("usage") or {}).get("completion_tokens") or 0) or len(t)
-    return (n - 1) / max(1e-6, t[-1] - t[0])
-
-
-def cmd_test(args):
-    reg = _reg()
-    key = _model_key(reg, args.model)
-    m = reg["models"][key]
-    st = _need_router()
-    if st["router"]["owner"] != key:
-        print(f"  {key} is not loaded: this request loads it first (owner now: {st['router']['owner'] or 'none'})")
-    print(f"  POST :{m['port']}/v1/chat/completions  max_tokens {args.max_tokens}\n")
-    try:
-        res = _stream_chat(m["port"], sr.model_names(key, m)[0], args.prompt or TEST_PROMPT, args.max_tokens)
-    except (RuntimeError, OSError) as e:
-        _die(str(e))
-    if res["reasoning"]:
-        print("  [thinking] " + res["reasoning"][:400].replace("\n", " ") + ("..." if len(res["reasoning"]) > 400 else ""))
-    print("  " + (res["text"][:1500] or "(no content)").replace("\n", "\n  "))
-    u = res["usage"]
-    print(f"\n  first token {res['ttft']:.2f}s   decode {_decode_tps(res):.1f} tok/s"
-          + (f"   tokens: prompt {u.get('prompt_tokens')} / completion {u.get('completion_tokens')}" if u else ""))
-
-
-_LOG_WORDS = {
-    "unit": ["pump", "valve", "boiler", "chiller", "compressor", "fan", "heater", "sensor", "relay", "inverter",
-             "turbine", "gearbox", "conveyor", "press", "mixer", "filter"],
-    "site": ["north yard", "east wing", "dock 4", "line 7", "the roof", "basement B", "hall 2", "the annex"],
-    "who": ["Adaeze", "Bjorn", "Chen", "Dalia", "Emeka", "Farah", "Goran", "Hana", "Ivo", "Jun", "Kalani", "Lior"],
-    "what": ["reported a pressure drop", "tripped its breaker", "ran hot", "logged a vibration spike",
-             "was serviced", "failed a self-test", "came back online", "drew excess current",
-             "missed a heartbeat", "was recalibrated", "leaked coolant", "passed inspection"],
-}
-
-
-def _bench_prompt(tokens: int, seed: int | None = None) -> str:
-    """About `tokens` tokens of varied maintenance-log text, then a question about it.
-
-    Varied on purpose: repeated filler lets lookup/speculative decoding copy from the prompt and inflates
-    decode speed. A random first line makes every prompt new, so no prefix cache can answer it."""
-    import random
-    rng = random.Random(seed if seed is not None else time.time_ns())
-    w = _LOG_WORDS
-    lines = [f"Log export {rng.getrandbits(64):016x}. Each line is one maintenance record."]
-    n = 0
-    while n * 41 < tokens:                                       # a record is ~41 tokens (Qwen3.8)
-        n += 1
-        lines.append(f"Record {n}: at {rng.randint(0, 23):02d}:{rng.randint(0, 59):02d} the {rng.choice(w['unit'])} "
-                     f"in {rng.choice(w['site'])} {rng.choice(w['what'])} ({rng.uniform(1, 999):.1f} units); "
-                     f"{rng.choice(w['who'])} filed ticket {rng.randint(10000, 99999)}.")
-    who = rng.choice(w["who"])
-    return ("\n".join(lines) + f"\n\nWhich three of these records about {who} look most serious, and why? "
-            "Answer in one short paragraph.")
-
-
-def _bench_one(port: int, model: str, runs: int, warmup: int, max_tokens: int, prompt_tokens: list[int],
-               thinking: bool = False, context: int | None = None, long_max_tokens: int = 128) -> dict:
-    extra = {} if thinking else NO_THINK
-    out = {"classes": {}, "long": []}
-    for i in range(warmup):
-        print(f"    warmup {i + 1}/{warmup}...", flush=True)
-        _stream_chat(port, model, BENCH_PROMPTS["chat"], 64, extra=extra)
-    for cls, prompt in BENCH_PROMPTS.items():
-        rates = []
-        for i in range(runs):
-            res = _stream_chat(port, model, prompt, max_tokens, extra=extra)
-            n = (res["usage"] or {}).get("completion_tokens") or len(res["times"])
-            rates.append(round(_decode_tps(res), 2))
-            print(f"    {cls:<6} run {i + 1}/{runs}: {rates[-1]:6.1f} tok/s  ({n} tok, ttft {res['ttft']:.2f}s)",
-                  flush=True)
-        out["classes"][cls] = round(statistics.median(rates), 2)   # of 2 runs: their mean, not the faster
-        out.setdefault("runs", {})[cls] = rates
-    for want in prompt_tokens or []:
-        # ~10% headroom: the filler's token estimate is rough, and the answer needs room too.
-        if context and want * 1.1 + long_max_tokens > context:
-            print(f"    long {want:>7}: skipped (context {context})")
-            out["long"].append({"want": want, "skipped": f"context {context}"})
-            continue
-        t0 = time.monotonic()
-        res = _stream_chat(port, model, _bench_prompt(want), long_max_tokens, extra=extra)
-        n = int((res["usage"] or {}).get("prompt_tokens") or want)
-        r = {"want": want, "prompt_tokens": n, "ttft": round(res["ttft"], 2),
-             "prefill_tps": round(n / max(1e-6, res["ttft"]), 1),
-             "decode_tps": round(_decode_tps(res), 2), "total_s": round(time.monotonic() - t0, 1)}
-        out["long"].append(r)
-        print(f"    long {n:>7} tok: prefill {r['ttft']:.1f}s = {r['prefill_tps']:.0f} tok/s, "
-              f"then decode {r['decode_tps']:.1f} tok/s", flush=True)
-    if out["long"] and out["long"][0].get("prefill_tps"):
-        out["prefill"] = out["long"][0]                       # the first format's field
-    return out
-
-
-def _bench_concurrent(port: int, model: str, clients: int, max_tokens: int, extra: dict) -> dict:
-    """`clients` requests sent at the same moment (distinct prompts, so no shared prefix): combined output
-    tok/s over the wall time from the first send to the last token, each stream's decode rate, first-token waits."""
-    import threading
-    prompts = list(BENCH_PROMPTS.values())
-    res: list = [None] * clients
-    gate = threading.Barrier(clients)
-
-    def one(i: int) -> None:
-        tag = f"[{os.urandom(4).hex()}] "                 # a new prompt each time: no prefix cache across runs
-        gate.wait()
-        try:
-            res[i] = _stream_chat(port, model, tag + prompts[i % len(prompts)], max_tokens, extra=extra)
-        except (RuntimeError, OSError) as e:
-            res[i] = e
-
-    th = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(clients)]
-    for t in th:
-        t.start()
-    for t in th:
-        t.join()
-    errs = [r for r in res if isinstance(r, BaseException)]
-    if errs:
-        raise RuntimeError(f"{len(errs)} of {clients} requests failed: {errs[0]}")
-    t0 = min(r["start"] for r in res)
-    t1 = max((r["times"][-1] if r["times"] else r["start"]) for r in res)
-    toks = [int((r["usage"] or {}).get("completion_tokens") or len(r["times"])) for r in res]
-    ttft = sorted(r["ttft"] for r in res)
-    return {"clients": clients, "tokens": sum(toks), "wall_s": round(t1 - t0, 2),
-            "aggregate_tps": round(sum(toks) / max(1e-6, t1 - t0), 2),
-            "per_stream_tps": round(statistics.median(_decode_tps(r) for r in res), 2),
-            "slowest_stream_tps": round(min(_decode_tps(r) for r in res), 2),
-            "ttft_median": round(statistics.median(ttft), 2), "ttft_max": round(ttft[-1], 2)}
-
-
-def _bench_concurrency(port: int, model: str, levels: list[int], runs: int, max_tokens: int,
-                       thinking: bool) -> list[dict]:
-    extra = {} if thinking else NO_THINK
-    out = []
-    for c in levels:
-        rs = []
-        for i in range(max(1, runs)):
-            r = _bench_concurrent(port, model, c, max_tokens, extra)
-            rs.append(r)
-            print(f"    {c} at once, run {i + 1}: {r['aggregate_tps']:6.1f} tok/s combined, "
-                  f"{r['per_stream_tps']:.1f} per stream (slowest {r['slowest_stream_tps']:.1f}), "
-                  f"first token {r['ttft_median']:.2f}s median / {r['ttft_max']:.2f}s max", flush=True)
-        med = {k: round(statistics.median(x[k] for x in rs), 2)
-               for k in ("aggregate_tps", "per_stream_tps", "slowest_stream_tps", "ttft_median", "ttft_max")}
-        out.append({"clients": c, **med, "runs": rs})
-    return out
-
-
-def cmd_benchmark(args):
-    reg = _reg()
-    keys = [_model_key(reg, x) for x in args.model]
-    if args.profile and len(keys) > 1:
-        _die("--profile goes with one model; for several models each runs its current profile")
-    st = _need_router()
-    plan = []                                                  # (key, profile)
-    for key in keys:
-        m = reg["models"][key]
-        for p in args.profile or [st["models"][key]["profile"]]:
-            if p not in m["profiles"]:
-                _die(f"{key} has no profile {p!r}")
-            plan.append((key, p))
-    orig = {key: st["models"][key]["profile"] for key in keys}
-    results = {}
-    try:
-        for key, p in plan:
-            m = reg["models"][key]
-            label = key if len(keys) > 1 else p
-            print(f"\n  == {key} / {p} ==")
-            cur = (_status() or {}).get("models", {}).get(key, {})
-            if not cur.get("enabled"):
-                _ctl("enable", model=key, profile=p)
-            elif cur.get("profile") != p:
-                print(f"    restarting with profile {p}")
-                _ctl("restart", model=key, profile=p)
-            t0 = time.time()
-            _ctl("load", model=key)
-            print(f"    loaded ({time.time() - t0:.0f}s)")
-            ctx = next((e.get("context_length") for e in _models_doc().get("data", [])
-                        if e.get("id") == sr.model_names(key, m)[0]), None)
-            par = (_status() or {}).get("models", {}).get(key, {})
-            par = {"asked": par.get("parallel_running") or par.get("parallel"),
-                   "engine": (par.get("live") or {}).get("parallel")}
-            print(f"    requests at once: {par['asked']}" + (f" (engine took {par['engine']})" if par["engine"] else ""))
-            try:
-                name = sr.model_names(key, m)[0]
-                if args.no_decode:
-                    for i in range(args.warmup):
-                        _stream_chat(m["port"], name, BENCH_PROMPTS["chat"], 64, extra={} if args.thinking else NO_THINK)
-                    results[label] = {"classes": {}, "long": []}
-                else:
-                    results[label] = _bench_one(m["port"], name, args.runs, args.warmup, args.max_tokens,
-                                                args.prompt_tokens, args.thinking, ctx, args.long_max_tokens)
-                if args.concurrency:
-                    results[label]["concurrency"] = _bench_concurrency(m["port"], name, args.concurrency, args.runs,
-                                                                       args.max_tokens, args.thinking)
-                results[label].update({"model": key, "profile": p, "context": ctx, "parallel": par})
-            except (RuntimeError, OSError) as e:
-                print(f"    FAILED: {e}")
-                results[label] = {"model": key, "profile": p, "context": ctx, "error": str(e)}
-    finally:
-        for key, p0 in orig.items():
-            cur = (_status() or {}).get("models", {}).get(key, {}).get("profile")
-            if cur and cur != p0:
-                print(f"\n  back to profile {p0} for {key}")
-                _ctl("restart", model=key, profile=p0)
-    if not args.no_decode:
-        print(f"\n  decode tok/s (median of {args.runs}, {args.max_tokens} tokens"
-              f"{', thinking on' if args.thinking else ', temperature 0, thinking off'})")
-        print(f"  {'':<16} {'context':>8} {'code':>7} {'chat':>7} {'agent':>7}")
-        for lab, r in results.items():
-            c = r.get("classes", {})
-            print(f"  {lab:<16} {r.get('context') or '?':>8} " + " ".join(f"{c.get(k, 0):>7.1f}" for k in BENCH_PROMPTS)
-                  + (f"   ERROR {r['error']}" if r.get("error") else ""))
-    if args.concurrency:
-        print(f"\n  requests at once ({args.max_tokens} tokens each, median of {max(1, args.runs)}): "
-              "combined tok/s / per stream / first token median")
-        print(f"  {'':<16} {'at once':>7} " + " ".join(f"{str(c) + ' clients':>24}" for c in args.concurrency))
-        for lab, r in results.items():
-            cells = []
-            for c in args.concurrency:
-                x = next((y for y in r.get("concurrency", []) if y["clients"] == c), None)
-                cells.append("-" if not x else
-                             f"{x['aggregate_tps']:.0f} / {x['per_stream_tps']:.0f} / {x['ttft_median']:.1f}s")
-            print(f"  {lab:<16} {str((r.get('parallel') or {}).get('asked') or '?'):>7} "
-                  + " ".join(f"{c:>24}" for c in cells) + (f"   ERROR {r['error']}" if r.get("error") else ""))
-    if args.prompt_tokens:
-        print(f"\n  long prompts: prefill tok/s (time to first token) / decode tok/s after it ({args.long_max_tokens} tokens)")
-        print(f"  {'':<16} " + " ".join(f"{('~' + _k(w)):>24}" for w in args.prompt_tokens))
-        for lab, r in results.items():
-            cells = []
-            for w in args.prompt_tokens:
-                x = next((y for y in r.get("long", []) if y["want"] == w), None)
-                cells.append("-" if not x else "n/a" if x.get("skipped") else
-                             f"{x['prefill_tps']:.0f} ({x['ttft']:.0f}s) / {x['decode_tps']:.1f}")
-            print(f"  {lab:<16} " + " ".join(f"{c:>24}" for c in cells))
-    os.makedirs(sr.BENCH_DIR, exist_ok=True)
-    path = os.path.join(sr.BENCH_DIR, f"{'+'.join(keys)}-{time.strftime('%Y%m%d-%H%M%S')}.json")
-    sr.write_json(path, {"models": keys, "time": int(time.time()), "runs": args.runs, "max_tokens": args.max_tokens,
-                         "prompt_tokens": args.prompt_tokens, "long_max_tokens": args.long_max_tokens,
-                         "concurrency": args.concurrency,
-                         "results": results})
-    _chown_run_user(path)
-    print(f"\n  saved {path}")
-
-
-def _k(n: int) -> str:
-    return f"{n // 1000}K" if n >= 1000 else str(n)
-
-
-def _models_doc() -> dict:
-    req = urllib.request.Request(f"http://127.0.0.1:{_router_port()}/v1/models", headers=_api_headers())
-    try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            return json.loads(r.read())
-    except (OSError, ValueError):
-        return {}
-
-
-# =============================================================================
 # LOGS / DOCTOR / API TESTER
 # =============================================================================
 def cmd_logs(args):
@@ -1734,7 +1448,9 @@ def cmd_doctor(args):
     if st:
         for k, m in st["models"].items():
             if m["enabled"]:
-                chk(m["listening"], f"{k}: listening on :{m['port']}", m.get("listen_error") or "")
+                ports = [m["port"], *(m.get("profile_ports") or {}).values()]
+                chk(m["listening"] and not m.get("listen_error"),
+                    f"{k}: listening on " + " ".join(f":{p}" for p in ports), m.get("listen_error") or "")
                 if m.get("error"):
                     chk(False, f"{k}: last error: {m['error'][:200]}")
     tok_owner = None
@@ -1810,6 +1526,10 @@ def _seed_api_tester(reg: dict, force: bool = False) -> None:
     for k, m in reg["models"].items():
         eps.append({"name": f"{m.get('name', k)} :{m['port']}", "url": f"http://localhost:{m['port']}/v1",
                     "auth": auth})
+        for pn, p in m["profiles"].items():
+            if p.get("port"):
+                eps.append({"name": f"{m.get('name', k)} [{pn}] :{p['port']}",
+                            "url": f"http://localhost:{p['port']}/v1", "auth": auth})
     keep = [e for e in doc.get("endpoints", []) if not str(e.get("name", "")).startswith(("Strata", "DeepSeek",
                                                                                           "GLM", "Qwen3.8"))]
     doc = {"test_prompt": doc.get("test_prompt") or "what is a buffer overflow", "endpoints": eps + keep}
@@ -1859,8 +1579,12 @@ def _public_host(reg: dict) -> str:
 def _print_client_setup(reg: dict, key: str) -> None:
     host = _public_host(reg)
     rp = _router_port(reg)
-    ports = ", ".join(f":{m['port']} {k}" for k, m in reg["models"].items())
-    print(f"""  Base URL     http://{host}:{rp}/v1   ("model" picks: {', '.join(sr.model_names(k, m)[0] for k, m in reg['models'].items())})
+    ports = ", ".join([f":{m['port']} {k}" for k, m in reg["models"].items()]
+                      + [f":{p['port']} {k}/{pn}" for k, m in reg["models"].items()
+                         for pn, p in m["profiles"].items() if p.get("port")])
+    picks = [sr.model_names(k, m)[0] for k, m in reg["models"].items()]
+    picks += [n for m in reg["models"].values() for pn in m["profiles"] for n in sr.profile_names(m, pn)[:1]]
+    print(f"""  Base URL     http://{host}:{rp}/v1   ("model" picks: {', '.join(picks)})
                one model per port: {ports}   (any host name works with a key)
   Header       Authorization: Bearer {key}
           or   x-api-key: {key}
@@ -2045,7 +1769,7 @@ def cmd_update(args):
         print(f"  router code changed ({', '.join(stale)}): `strata_manager.py router install` restarts it with "
               "this version (the loaded model reloads on its next request)")
         return
-    cmd_router(argparse.Namespace(action="install", lines=0, follow=False))
+    _cli("router", "install")
 
 
 # =============================================================================
@@ -2130,8 +1854,47 @@ def cmd_engines(args):
             done = se.rollback(reg, [_model_key(reg, n) for n in names])
             _chown_run_user(sr.REGISTRY_FILE)
             _after_engine_change(done, args.restart)
+        elif act in ("remove", "prune"):
+            names = args.names if act == "remove" else se.unused(reg)
+            if not names:
+                _die("engines remove ENGINE..." if act == "remove" else "every engine is in use")
+            se.remove(reg, names)
+            _chown_run_user(sr.REGISTRY_FILE)
+            if _status(timeout=3):
+                _ctl("reload")
+            print("  undo: `strata_manager.py history restore 1`")
     except (se.EngineError, sr.RegistryError, OSError) as e:
         _die(str(e))
+
+
+def cmd_history(args):
+    """The registry versions save_registry kept: list them, diff one against the live registry, or restore it."""
+    kept = sr.history()
+    if args.action == "list":
+        if not kept:
+            print(f"  no earlier versions yet (every change to {sr.REGISTRY_FILE} keeps the one it replaces)")
+        for i, p in enumerate(kept[:30], 1):
+            print(f"  {i:>3}. {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(os.path.getmtime(p)))}  "
+                  f"{os.path.basename(p)}")
+        if len(kept) > 30:
+            print(f"  ... {len(kept) - 30} more in {os.path.dirname(kept[0])}")
+        if kept:
+            print("\n  `history diff N` shows what changed since; `history restore N` puts it back (reversible)")
+        return
+    if not 1 <= args.n <= len(kept):
+        _die(f"no version {args.n} (there are {len(kept)}: `history`)")
+    path = kept[args.n - 1]
+    if args.action == "diff":
+        subprocess.call(["diff", "-u", "--label", os.path.basename(path), "--label", "now", path, sr.REGISTRY_FILE])
+        return
+    try:
+        reg = sr.load_registry(path)
+    except sr.RegistryError as e:
+        _die(f"{os.path.basename(path)} does not validate with this code: {e}")
+    _save_registry(reg)
+    print(f"  restored {os.path.basename(path)} (the registry it replaced is now `history` 1)")
+    if _status(timeout=3):
+        print("  " + "; ".join(_ctl("reload").get("notes") or ["router reloaded the registry"]))
 
 
 def _tui_act_engines(stdscr):
@@ -2147,9 +1910,17 @@ def _tui_act_engines(stdscr):
             items.append((txt, curses.color_pair(col) | (curses.A_BOLD if r["state"] == "update" else 0)))
         promoted = [m for m, md in _reg()["models"].items() if md.get(se.PREV_KEY)]
         items.append((f"Roll back a promotion ({len(promoted)} promoted model(s))", curses.A_DIM if not promoted else 0))
+        unused = se.unused(_reg())
+        items.append((f"Remove the unused engines ({', '.join(unused) or 'none'}; their folders stay)",
+                      curses.A_DIM if not unused else 0))
         i = tui.select(stdscr, "Engines: running version vs GitHub (Enter on an engine to update it)", items)
         if i < 0:
             return
+        if i == len(rows) + 1:
+            if unused and tui.confirm(stdscr, f"Take {', '.join(unused)} out of the registry? (`history restore 1` "
+                                              "undoes it)", default=False):
+                tui.run_cmd(stdscr, _cli, "engines", "prune")
+            continue
         if i == len(rows):
             if not promoted:
                 continue
@@ -2216,7 +1987,7 @@ def _tui_pick_model(stdscr, title: str, *, enabled_only=False, st: dict | None =
             continue
         state = sm.get("state", "?")
         attr = curses.color_pair(STATE_COLORS.get(state, 0)) if STATE_COLORS.get(state) else 0
-        items.append((f"{m.get('name', k):<25} :{m['port']}  {state:<11} {sm.get('profile', '')}", attr))
+        items.append((f"{m.get('name', k):<25} :{m['port']}  {state:<11} {_profile_cell(sm) if sm else ''}", attr))
         keys.append(k)
     if not keys:
         tui.pause(stdscr, "No models. Press Enter ...")
@@ -2230,15 +2001,11 @@ def _tui_pick_profile(stdscr, key: str, title: str):
     m = reg["models"][key]
     st = (_status() or {}).get("models", {}).get(key, {})
     names = list(m["profiles"])
-    items = [(f"{'*' if n == st.get('profile') else ' '} {n:<12} {sr.effective_profile(m, n)['desc'][:100]}", 0)
-             for n in names]
+    lines = _profile_lines(reg, key)
+    items = [(f"{'*' if n == st.get('profile') else ' '} {lines[n]}", 0) for n in names]
     start = names.index(st["profile"]) if st.get("profile") in names else 0
     i = tui.select(stdscr, title, items, start=start)
     return names[i] if i >= 0 else None
-
-
-def _ns(**kw):
-    return argparse.Namespace(**kw)
 
 
 def _tui_router_needed(stdscr) -> bool:
@@ -2253,13 +2020,13 @@ def _tui_act_load(stdscr):
         return
     k = _tui_pick_model(stdscr, "Load which model onto the GPUs? (the current one is unloaded)")
     if k:
-        tui.run_cmd(stdscr, cmd_load, _ns(model=k, profile=None, no_wait=False))
+        tui.run_cmd(stdscr, _cli, "load", k)
 
 
 def _tui_act_unload(stdscr):
     if not _tui_router_needed(stdscr):
         return
-    tui.run_cmd(stdscr, cmd_unload, _ns(model=None, force=False))
+    tui.run_cmd(stdscr, _cli, "unload")
 
 
 def _tui_act_startstop(stdscr):
@@ -2271,11 +2038,11 @@ def _tui_act_startstop(stdscr):
         return
     if st["models"][k]["enabled"]:
         if tui.confirm(stdscr, f"Stop {k}? (unloads it and closes port {st['models'][k]['port']})", default=False):
-            tui.run_cmd(stdscr, cmd_stop, _ns(model=k))
+            tui.run_cmd(stdscr, _cli, "stop", k)
     else:
         p = _tui_pick_profile(stdscr, k, f"Start {k} with which profile?")
         if p:
-            tui.run_cmd(stdscr, cmd_start, _ns(model=k, profile=p, load=False))
+            tui.run_cmd(stdscr, _cli, "start", k, "--profile", p)
 
 
 def _tui_act_profile(stdscr):
@@ -2288,8 +2055,7 @@ def _tui_act_profile(stdscr):
     if not p:
         return
     load = tui.confirm(stdscr, f"Load {k} ({p}) now?", default=False)
-    tui.run_cmd(stdscr, cmd_load if load else cmd_restart,
-                _ns(model=k, profile=p, no_wait=False) if load else _ns(model=k, profile=p))
+    tui.run_cmd(stdscr, _cli, "load" if load else "restart", k, "--profile", p)
 
 
 def _tui_act_parallel(stdscr):
@@ -2325,9 +2091,9 @@ def _tui_act_parallel(stdscr):
                and tui.confirm(stdscr, f"{k} is loaded. Restart it now so the change applies? (reloads, ~30-50 s)",
                                default=False))
     if k is None:
-        tui.run_cmd(stdscr, cmd_parallel, _ns(model=None, n=None, profile=None, default=vals[j], now=False))
+        tui.run_cmd(stdscr, _cli, "parallel", "--default", vals[j])
     else:
-        tui.run_cmd(stdscr, cmd_parallel, _ns(model=k, n=str(vals[j]), profile=None, default=None, now=now))
+        tui.run_cmd(stdscr, _cli, "parallel", k, vals[j], *(["--now"] if now else []))
 
 
 def _tui_act_pin(stdscr):
@@ -2336,7 +2102,7 @@ def _tui_act_pin(stdscr):
     st = _status()
     k = _tui_pick_model(stdscr, "Keep which model loaded (pin / unpin)?", enabled_only=True, st=st)
     if k:
-        tui.run_cmd(stdscr, cmd_keepalive, _ns(model=k, off=st["models"][k]["pinned"], no_load=False))
+        tui.run_cmd(stdscr, _cli, "keepalive", k, *(["--off"] if st["models"][k]["pinned"] else []))
 
 
 def _tui_act_hold(stdscr):
@@ -2345,13 +2111,13 @@ def _tui_act_hold(stdscr):
     st = _status()
     if st["router"]["hold"]:
         if tui.confirm(stdscr, f"Release the hold ({st['router']['hold']['reason']})?", default=True):
-            tui.run_cmd(stdscr, cmd_hold, _ns(off=True, duration="1h", reason="", keep_loaded=False))
+            tui.run_cmd(stdscr, _cli, "hold", "--off")
         return
     opts = ["30m", "1h", "2h", "4h", "8h"]
     i = tui.select(stdscr, "Hold the GPUs (unload, refuse loads) for how long?", [(o, 0) for o in opts])
     if i >= 0:
         reason = tui.text(stdscr, "Reason (shown to clients): ", default="GPUs lent out")
-        tui.run_cmd(stdscr, cmd_hold, _ns(off=False, duration=opts[i], reason=reason, keep_loaded=False))
+        tui.run_cmd(stdscr, _cli, "hold", "--for", opts[i], f"--reason={reason}")
 
 
 def _tui_act_test(stdscr):
@@ -2359,7 +2125,7 @@ def _tui_act_test(stdscr):
         return
     k = _tui_pick_model(stdscr, "Test which model? (loads it if needed)", enabled_only=True)
     if k:
-        tui.run_cmd(stdscr, cmd_test, _ns(model=k, prompt=None, max_tokens=400))
+        tui.run_cmd(stdscr, _cli, "test", k)
 
 
 def _tui_act_bench(stdscr):
@@ -2368,16 +2134,16 @@ def _tui_act_bench(stdscr):
     k = _tui_pick_model(stdscr, "Benchmark which model?", enabled_only=True)
     if not k:
         return
-    m = _reg()["models"][k]
-    names = list(m["profiles"])
+    reg = _reg()
+    names = list(reg["models"][k]["profiles"])
     picks = tui.select(stdscr, "Space picks profiles, Enter runs (none = the running one)",
-                       [(f"{n:<12} {sr.effective_profile(m, n)['desc'][:90]}", 0) for n in names], multi=True)
-    pf = tui.confirm(stdscr, "Also time a ~8K-token prompt (prefill)?", default=False)
+                       [(line, 0) for line in _profile_lines(reg, k).values()], multi=True)
+    pf = tui.confirm(stdscr, "Also time a ~32K-token prompt (prefill)?", default=False)
     cc = tui.confirm(stdscr, "Also send 1 and 2 requests at once (parallel serving)?", default=False)
-    tui.run_cmd(stdscr, cmd_benchmark, _ns(model=[k], profile=[names[i] for i in picks] or None, runs=BENCH_RUNS,
-                                           warmup=BENCH_WARMUP, max_tokens=BENCH_MAX_TOKENS,
-                                           prompt_tokens=[8000] if pf else [], long_max_tokens=128,
-                                           thinking=False, concurrency=[1, 2] if cc else [], no_decode=False))
+    argv = ["benchmark", k] + [f"--profile={names[i]}" for i in picks]
+    argv += ["--prompt-tokens", "32000"] if pf else []
+    argv += ["--concurrency", "1", "--concurrency", "2"] if cc else []
+    tui.run_cmd(stdscr, _cli, *argv)
 
 
 def _tui_act_settings(stdscr):
@@ -2385,7 +2151,7 @@ def _tui_act_settings(stdscr):
     if k:
         p = _tui_pick_profile(stdscr, k, f"{k}: which profile?")
         if p:
-            tui.run_cmd(stdscr, cmd_settings, _ns(model=k, profile=p, json=False))
+            tui.run_cmd(stdscr, _cli, "settings", k, "--profile", p)
 
 
 def _tui_act_profiles(stdscr):
@@ -2395,14 +2161,13 @@ def _tui_act_profiles(stdscr):
     acts = ["List profiles", "Set the default profile", "Edit the registry in $EDITOR"]
     i = tui.select(stdscr, f"{k}: profiles", [(a, 0) for a in acts])
     if i == 0:
-        tui.run_cmd(stdscr, cmd_profiles, _ns(model=k, edit=False, add=None, remove=None, default=None))
+        tui.run_cmd(stdscr, _cli, "profiles", k)
     elif i == 1:
         p = _tui_pick_profile(stdscr, k, "Default profile?")
         if p:
-            tui.run_cmd(stdscr, cmd_profiles, _ns(model=k, edit=False, add=None, remove=None, default=p))
+            tui.run_cmd(stdscr, _cli, "profiles", k, "--default", p)
     elif i == 2:
-        tui.run_cmd(stdscr, cmd_profiles, _ns(model=k, edit=True, add=None, remove=None, default=None),
-                    pause_after=True)
+        tui.run_cmd(stdscr, _cli, "profiles", k, "--edit")
 
 
 def _tui_act_groups(stdscr):
@@ -2425,13 +2190,13 @@ def _tui_act_groups(stdscr):
     j = tui.select(stdscr, f"Slot {n}", [(a, 0) for a in acts])
     if j == 0:
         name = tui.text(stdscr, "Name: ", default=(g or {}).get("name", ""))
-        tui.run_cmd(stdscr, cmd_groups, _ns(action="save", slot=n, name=name, preload=False, wait=True))
+        tui.run_cmd(stdscr, _cli, "groups", "save", n, f"--name={name}")
     elif j == 1:
-        tui.run_cmd(stdscr, cmd_groups, _ns(action="restore", slot=n, name="", preload=False, wait=True))
+        tui.run_cmd(stdscr, _cli, "groups", "restore", n)
     elif j == 2:
-        tui.run_cmd(stdscr, cmd_autostart, _ns(action="set", slot=n))
+        tui.run_cmd(stdscr, _cli, "autostart", "set", n)
     elif j == 3 and tui.confirm(stdscr, f"Clear slot {n}?", default=False):
-        tui.run_cmd(stdscr, cmd_groups, _ns(action="clear", slot=n, name="", preload=False, wait=True))
+        tui.run_cmd(stdscr, _cli, "groups", "clear", n)
 
 
 def _attr_dim():
@@ -2475,7 +2240,7 @@ def _tui_act_router(stdscr):
     if action == "logs":
         tui.shell_out(stdscr, ["journalctl", "-u", UNIT_NAME, "-n", "100", "--no-pager"])
         return
-    tui.run_cmd(stdscr, cmd_router, _ns(action=action, lines=100, follow=False))
+    tui.run_cmd(stdscr, _cli, "router", action)
 
 
 def _tui_apikey_screen(reg: dict):
@@ -2519,7 +2284,7 @@ def _tui_act_apikeys(stdscr):
         if i == n:
             name = tui.text(stdscr, "Name for the new key (who or what uses it, e.g. analyst): ")
             if name:
-                tui.run_cmd(stdscr, cmd_apikey, _ns(action="new", name=name, new_name=None))
+                tui.run_cmd(stdscr, _cli, "apikey", "new", "--", name)
             continue
         if i == n + 1:
             tui.run_cmd(stdscr, lambda: (print("  (use your own key in place of <key>; `show` prints one)\n"),
@@ -2534,11 +2299,11 @@ def _tui_act_apikeys(stdscr):
                                                      ("Revoke", curses.color_pair(_C_RED)), ("Back", 0)],
                        header=info)
         if j == 0:
-            tui.run_cmd(stdscr, cmd_apikey, _ns(action="show", name=k["name"], new_name=None))
+            tui.run_cmd(stdscr, _cli, "apikey", "show", "--", k["name"])
         elif j == 1:
             new = tui.text(stdscr, f"New name for {k['name']!r}: ")
             if new and new != k["name"]:
-                tui.run_cmd(stdscr, cmd_apikey, _ns(action="rename", name=k["name"], new_name=new))
+                tui.run_cmd(stdscr, _cli, "apikey", "rename", "--", k["name"], new)
         elif j == 2:
             explain = ["Clients using it get 401 from the next request. " + (
                            f"It was last used {_ago(u.get('last_used'))}"
@@ -2548,7 +2313,7 @@ def _tui_act_apikeys(stdscr):
             if n == 1:
                 tui.pause(stdscr, "That is the last key: make another first. Press Enter ...")
             elif tui.confirm(stdscr, f"Revoke {k['name']!r}?", default=False, explain=explain):
-                tui.run_cmd(stdscr, cmd_apikey, _ns(action="revoke", name=k["name"], new_name=None))
+                tui.run_cmd(stdscr, _cli, "apikey", "revoke", "--", k["name"])
                 sel = 0
 
 
@@ -2603,7 +2368,7 @@ def _tui_header(refresh_ms: int) -> list:
                                                                              "waiting-gpu") else "○")
             row = [("  ", 0), (dot, sattr), (f" {m['name'][:25]:<25} ", 0),
                    (f":{m['port']:<6}", curses.color_pair(_C_CYAN)), (f"{m['state']:<11} ", sattr),
-                   (f"{m['profile'][:12]:<12} ", dim)]
+                   (f"{_profile_cell(m)[:24]:<12} ", dim)]
             extra = [(f"{_at_once(m)}  ", dim)]
             busy = (m.get("live") or {}).get("slots_busy")
             if m["state"] == "loaded" and busy:
@@ -2624,7 +2389,7 @@ def _tui_header(refresh_ms: int) -> list:
             if m.get("error"):
                 extra.append((f"ERR {m['error'][:70]}", curses.color_pair(_C_RED)))
             if m.get("listen_error"):
-                extra.append((f"port busy", curses.color_pair(_C_RED)))
+                extra.append(("port busy", curses.color_pair(_C_RED)))
             hdr.append(row + extra)
         rest = [m for k, m in st["models"].items() if k not in active]
         if rest:
@@ -2679,13 +2444,13 @@ def _tui_main(stdscr):
         ("Settings (command, engine args, env)", _tui_act_settings),
         ("Profiles", _tui_act_profiles),
         ("Groups / boot group", _tui_act_groups),
-        ("Token usage", lambda s: tui.run_cmd(s, cmd_tokens, _ns(poll=True))),
+        ("Token usage", lambda s: tui.run_cmd(s, _cli, "tokens", "--poll")),
         ("View logs", _tui_act_logs),
         ("API keys", _tui_act_apikeys),
         ("API tester", _tui_act_api_tester),
         ("Router service", _tui_act_router),
         ("Engines: versions and updates", _tui_act_engines),
-        ("Environment check", lambda s: tui.run_cmd(s, cmd_doctor, None)),
+        ("Environment check", lambda s: tui.run_cmd(s, _cli, "doctor")),
         ("Quit", None),
     ]
     refresh_ms = 3000
@@ -2713,7 +2478,7 @@ def _tui_main(stdscr):
 # =============================================================================
 # CLI
 # =============================================================================
-def main():
+def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Strata service manager -- switch, pin, hold, test and benchmark the Strata model servers",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2808,27 +2573,8 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.add_argument("slot", nargs="?", type=int, default=0)
     s.set_defaults(fn=cmd_autostart)
 
-    s = sub.add_parser("test", help="one streamed request with timing (loads the model if needed)")
-    s.add_argument("model")
-    s.add_argument("--prompt")
-    s.add_argument("--max-tokens", type=int, default=400)
-    s.set_defaults(fn=cmd_test)
-    s = sub.add_parser("benchmark", help="decode, prefill and long-context tok/s, per profile or across models")
-    s.add_argument("model", nargs="+", help="one model (with --profile), or several to compare")
-    s.add_argument("--profile", action="append", help="benchmark this profile (repeatable; default: the running one)")
-    s.add_argument("--runs", type=int, default=BENCH_RUNS)
-    s.add_argument("--warmup", type=int, default=BENCH_WARMUP)
-    s.add_argument("--max-tokens", type=int, default=BENCH_MAX_TOKENS)
-    s.add_argument("--prompt-tokens", type=int, action="append", default=[],
-                   help="also time a prompt about this long: prefill, then decode at that depth (repeatable; "
-                        "sizes past a model's context are skipped)")
-    s.add_argument("--long-max-tokens", type=int, default=128, help="tokens generated after each long prompt")
-    s.add_argument("--thinking", action="store_true", help="leave thinking and sampling at the model's defaults")
-    s.add_argument("--concurrency", type=int, action="append", default=[], metavar="N",
-                   help="also send N requests at once: combined and per-stream tok/s, first-token wait "
-                        "(repeatable, e.g. --concurrency 1 --concurrency 2)")
-    s.add_argument("--no-decode", action="store_true", help="skip the one-request code/chat/agent runs")
-    s.set_defaults(fn=cmd_benchmark)
+    import strata_bench
+    strata_bench.add_parsers(sub)
     s = sub.add_parser("tokens", help="tokens served, per model and per window")
     s.add_argument("--poll", action="store_true", help="read the servers' counters first")
     s.set_defaults(fn=cmd_tokens)
@@ -2861,8 +2607,9 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.add_argument("--no-test", action="store_true", help="skip the test suite")
     s.set_defaults(fn=cmd_update)
     s = sub.add_parser("engines", help="engine versions vs GitHub: list | check | stage ENGINE | promote OLD NEW | "
-                                       "rollback [MODEL...]")
-    s.add_argument("action", nargs="?", default="list", choices=("list", "check", "stage", "promote", "rollback"))
+                                       "rollback [MODEL...] | remove ENGINE... | prune (remove every unused one)")
+    s.add_argument("action", nargs="?", default="list",
+                   choices=("list", "check", "stage", "promote", "rollback", "remove", "prune"))
     s.add_argument("names", nargs="*")
     s.add_argument("--to", metavar="TAG", help="stage: this release instead of the latest")
     s.add_argument("--models", metavar="A,B", help="promote: only these models")
@@ -2870,6 +2617,10 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.add_argument("--restart", action="store_true", help="promote/rollback: restart a loaded model now")
     s.add_argument("--refresh", action="store_true", help="list: ask GitHub now")
     s.set_defaults(fn=cmd_engines)
+    s = sub.add_parser("history", help="earlier versions of the registry: list | diff N | restore N")
+    s.add_argument("action", nargs="?", default="list", choices=("list", "diff", "restore"))
+    s.add_argument("n", nargs="?", type=int, default=1, help="1 = the newest kept version")
+    s.set_defaults(fn=cmd_history)
     s = sub.add_parser("doctor", help="check the install end to end")
     s.set_defaults(fn=cmd_doctor)
     s = sub.add_parser("apikey", help="the clients' API keys: list | show NAME | new NAME | rename NAME NEW | revoke NAME")
@@ -2880,7 +2631,17 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s = sub.add_parser("api-tester", help="the whiptail API tester, seeded with the router's ports")
     s.set_defaults(fn=cmd_api_tester)
 
-    args = p.parse_args()
+    return p
+
+
+def _cli(*argv: str) -> None:
+    """Run a subcommand as from the command line (the TUI's actions do: every option gets its default)."""
+    args = _parser().parse_args([str(a) for a in argv])
+    args.fn(args)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parser().parse_args(argv)
     if os.geteuid() != 0:
         _die("run as root (it reads the router's control token and manages the systemd unit)")
     if not args.cmd:
@@ -2890,4 +2651,5 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("strata_manager", sys.modules["__main__"])   # strata_bench imports this module
     main()

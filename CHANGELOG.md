@@ -2,6 +2,71 @@
 
 ## Unreleased
 
+- **Variants as profiles.** A profile can have `names` and a `port` of its
+  own: a request naming one (on the router port or the model's port), or sent
+  to that port, runs that profile, so a 128K/256K/1M window or another quant
+  of the same weights on the same engine is a profile of one model instead of
+  a model of its own (one frontend, one backend port, one place to change).
+  Switching profiles is a swap like one to another model (the running
+  requests finish first; the fairness grace applies); the model's own profile
+  stays, and `status` shows `256k (set: best)`. `/v1/models` lists each named
+  profile with its context and quant; `load`, `test` and `benchmark` take a
+  profile's name. A failed load backs off only the profile that failed.
+- **Model and quant shown with the profiles.** Every profile list and picker
+  (`list`, `profiles`, `settings`, the TUI's profile and benchmark pickers)
+  shows the model the profile runs, its quant and context window, in
+  columns; benchmark results and `/v1/models` carry both (`weights`,
+  `quant`). A profile's `weights` / `quant` fields win; otherwise they are read
+  from the base config's GGUF file or pack name (`dsv41-ud-q8_k_xl` ->
+  `UD-Q8_K_XL`), the model falling back to the config's `model_name`.
+- **Registry history.** Every change to the registry (CLI, TUI, engines,
+  `profiles --edit`) keeps the version it replaced in
+  `$STRATA_MGR_DIR/history/` (the newest 100). `history` lists them,
+  `history diff N` shows the changes since, `history restore N` puts one back
+  and reloads the router. `engines promote` no longer writes its own
+  `models.json.bak-*` copies.
+- **`engines remove ENGINE...` / `engines prune`** take engine entries that no
+  model runs on (and none would roll back to) out of the registry; their
+  folders stay on disk and are named. The TUI's Engines screen offers it.
+- **`test` and `benchmark` moved to `strata_bench.py`**, and the benchmark got
+  simpler: one prompt generator for the code/chat/agent context and the long
+  prompts' maintenance log (the long prompt's question no longer names a
+  person); a test's engine figures come from all its runs' rows at once;
+  the requests-at-once results lose their duplicate fields
+  (`aggregate_tps`, `per_stream_tps`, `ttft_median`: use `total_tps`,
+  `decode_tps`, `ttft`) and the decode-only `classes` field is gone (it is
+  `rounds.<class>.decode_tps`). Removed the unused steady-rate helper.
+- **The TUI runs every action through the command line's parser**, so each
+  option gets its parser default (a TUI path could miss a new option before).
+- Router: the unused `socket` import is gone; `doctor` checks profile ports too.
+
+- **Benchmark: prefill, draft and expert-cache figures.** Each run now reads
+  the engine's own record of its request from the frontend's `/metrics`
+  (Strata and Maya both keep one): prefill tok/s (prompt tokens read, not
+  those reused from the cache), speculative drafts kept of offered, and the
+  share of routed MoE experts found in VRAM. The saved JSON gets `engine`
+  blocks with the counts, the engine's decode tok/s and the PCIe share. The
+  rows carry no request id: when other clients' requests finish alongside,
+  the rows whose token counts match are used, or the run has no engine
+  figures (counted as `engine_misses`). DeepSeek's ds4 engine does not count
+  expert hits, so it shows `-` there.
+- **Benchmark output in tables.** Each run is a row of a box-drawn table as
+  it ends (prompt and answer tokens, first token, prefill, decode, total,
+  drafts kept, VRAM hit), and the results are one table of medians with a
+  title line per model or profile (context, requests at once), in place of
+  the separate decode, requests-at-once and long-prompt tables.
+- **Benchmark: ~8K-token prompts, cold then hot runs.** The code, chat and
+  agent tests now put ~8K tokens of matching context before the task (a
+  Python module, sky observers' notes, a repo's file list and grep output),
+  new and varied each run so no prefix cache answers it: prefill measured on
+  a few dozen tokens was mostly the first token's latency. `--prompt-size N`
+  changes it (`0`: the short lab prompts, which compare with the engines' lab
+  scripts). Every test (each class, each long prompt, each requests-at-once
+  level) runs once cold, shown but not counted, then `--runs` (2) times hot,
+  whose median is its result; the results table shows both rows.
+  `--cold N` (was `--warmup`, still accepted) sets the cold runs; the one
+  short warmup request at the start is gone. The TUI's optional long prompt
+  is now ~32K tokens.
 - **Router: no second frontend at startup.** The router opened its ports and
   then started the lazy frontends without the model's lock, so a request that
   arrived in that moment started one of its own: the second frontend could not

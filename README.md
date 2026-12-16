@@ -17,9 +17,11 @@ box is in the code: models, engines and ports live in a registry file.
 - Swap on demand, fairness grace, idle unload, pin (keepalive), hold (lend the GPUs out)
 - Waits for other GPU users (e.g. Unsloth Studio) instead of killing them
 - Named per-client **API keys**, managed live (no restart), usage per key
-- Profiles that extend each other (`set_args`, `env`), engine-wide default args
+- Profiles that extend each other (`set_args`, `env`), engine-wide default args; a profile can have its
+  own names and port (a 256K or another-quant variant is a profile, not another model), and shows its quant
 - Requests at once per model / profile, groups of served models, a boot group
-- Token history, streaming test, benchmark (decode, prefill, long context, concurrency), doctor
+- Token history, streaming test, benchmark (decode, prefill, long context, concurrency, speculative drafts kept, MoE experts found in VRAM), doctor
+- Every registry change keeps the version it replaced (`history`, `history restore N`)
 - `update`: pull, test and install a new version of this code safely
 - **Engine updates:** flags when an engine's GitHub upstream has a newer release
   (status, TUI header), then stages it beside the running one, promotes models
@@ -29,7 +31,8 @@ box is in the code: models, engines and ports live in a registry file.
 | File | What it is |
 |---|---|
 | `strata_router.py` | The service (user `strata`). Owns the public ports, starts frontends, decides which model holds the GPUs, proxies (streaming included), unloads on idle, banks token counts. |
-| `strata_manager.py` | The CLI + TUI (root). Installs and updates the service, switches models and profiles, pins, holds, groups, API keys, test, benchmark, logs, doctor. |
+| `strata_manager.py` | The CLI + TUI (root). Installs and updates the service, switches models and profiles, pins, holds, groups, API keys, logs, history, doctor. The TUI runs every action through the CLI's parser. |
+| `strata_bench.py` | `test` and `benchmark` (manager only). |
 | `strata_registry.py` | The registry both share: engines, models, profiles, and how a profile becomes a run config. |
 | `strata_engines.py` | Engine versions vs GitHub; stage / promote / roll back engine updates (manager only). |
 | `tui_lib.py` | Curses widgets. |
@@ -115,6 +118,7 @@ python strata_manager.py engines stage maya       # build the latest beside the 
 python strata_manager.py engines promote maya maya-1193 [--models glm] [--restart]
 python strata_manager.py test glm ; python strata_manager.py benchmark glm
 python strata_manager.py engines rollback glm     # back to what it ran before (every promoted model if none named)
+python strata_manager.py engines prune            # drop the engine entries nothing uses (or: engines remove ENGINE...)
 ```
 
 An update never changes a running engine in place:
@@ -131,11 +135,14 @@ An update never changes a running engine in place:
 2. **promote** moves models to it. Their base configs are copied with the old
    folders swapped for the new ones (`ud-q4_k_xl-0222.json` ->
    `ud-q4_k_xl-0225.json`); every path the new configs and engine use must
-   exist, or nothing changes. The registry is backed up, the router reloads it,
+   exist, or nothing changes. The registry it replaces goes to `history/`, the router reloads it,
    and a loaded model restarts on it with `--restart` (else on its next start).
    Each model remembers what it ran before.
 3. **rollback** puts models back on that. Old engine folders and configs are
    never deleted.
+4. **remove** / **prune** take engines no model runs on (and none would roll
+   back to) out of the registry; their folders stay on disk, and the command
+   says which. `history restore 1` undoes it.
 
 The `source` block:
 
@@ -251,6 +258,41 @@ switch, `null` removes it. `env` values: `null` removes the variable. A
 profile may also add `server_args` (frontend flags), `idle_unload_s` and
 `parallel`. Relative `config` paths are under `$STRATA_MGR_DIR`.
 
+A profile's `quant` (e.g. `"UD-Q4_K_XL"`, `"Maya-M"`) is shown wherever
+profiles are listed or picked, in `/v1/models` and in benchmark results.
+Without one it is read from the base config's model file or pack name
+(`--native`, `--model`, `--pack`, `--glm-pack`: `dsv41-ud-q8_k_xl` ->
+`UD-Q8_K_XL`); a profile with its own `config` does not inherit it. Next to
+it is the model the profile runs: its `weights` (e.g. `"deepseek-v4.1f-1214"`),
+else the GGUF file's name before the quant (`Qwen3.8-Flash-Next`), else the
+base config's `model_name`. Set `weights` where the engine reads a pack or
+its `model_name` must be a catalog name rather than the real release.
+
+**Variants as profiles.** A profile with `names` and/or a `port` of its own
+is something clients can ask for, like a model:
+
+```json
+"best-256k": {"extends": "best", "set_args": {"--max-context": "262144"},
+              "names": ["qwen3.8-flash-next-256k", "flashnext-256k"], "port": 10133}
+```
+
+A request naming one of those names (on the router port or the model's own
+port), or sent to the profile's port, runs that profile. The model's own
+names run its own profile (the one `start`/`restart --profile` set). When the
+loaded model runs another profile than a request wants, it is a swap like
+one to another model: the running requests finish, the frontend restarts with
+the profile, the model loads again; the fairness grace applies the same way.
+The model's own profile does not change: `status` shows `256k (set: best)`.
+Names must be unique across models and profiles; the variants share one
+`backend_port` and one frontend. `GET /v1/models` lists each named profile
+with its context window and quant.
+
+**History.** Every registry change (CLI, TUI, engines, `profiles --edit`)
+copies the version it replaces to
+`$STRATA_MGR_DIR/history/` (the newest 100 kept). `history` lists them,
+`history diff N` shows what changed since, `history restore N` puts one back
+and reloads the router.
+
 When the router starts a model it writes the result to `run/<model>.json`:
 the engine log goes to `<log dir>/<model>-engine.log`, the listen settings
 are dropped, `allowed_hosts` and `gpu` are added. That file is regenerated on
@@ -265,7 +307,8 @@ the registry in `$EDITOR` and reloads the router.
 | Port | Serves |
 |---|---|
 | router port (10100) | the request's `"model"` picks the server (any name or alias; `GET /v1/models` lists them with their context window) |
-| each model's `port` | that model, whatever `"model"` says (handy for Claude Code, Open WebUI, ...) |
+| each model's `port` | that model, whatever `"model"` says (handy for Claude Code, Open WebUI, ...); a profile's own name picks that profile |
+| a profile's `port` | that profile of its model, whatever `"model"` says |
 | `backend_port`s | the frontends, 127.0.0.1 only |
 
 Everything the frontends serve passes through: OpenAI `/v1/chat/completions`,
@@ -351,14 +394,15 @@ loaded model keeps its setting until it restarts (`--now`, or `restart`).
 python strata_manager.py                     # TUI: the active model(s), GPUs, CPU/RAM, tokens; every action
 python strata_manager.py status [-v]
 python strata_manager.py load glm            # swap a model onto the GPUs now
+python strata_manager.py load flashnext-256k # ... or one of its named profiles (its own profile stays as it is)
 python strata_manager.py unload              # free the GPUs
 python strata_manager.py restart deepseek --profile full     # switch profile (restarts its frontend)
 python strata_manager.py keepalive flashnext [--off]         # pin / unpin
 python strata_manager.py hold --for 2h --reason "lab run"   # ... and `hold --off`
 python strata_manager.py start|stop glm      # serve / stop serving (opens / closes its port)
 python strata_manager.py test glm            # one streamed request (loads it if needed)
-python strata_manager.py benchmark glm --profile maya-m --profile maya-l [--prompt-tokens 8000]
-python strata_manager.py benchmark flashnext flashnext-256k --prompt-tokens 32000 --prompt-tokens 200000
+python strata_manager.py benchmark glm --profile maya-m --profile maya-l [--prompt-tokens 32000]   # ~8K prompts, 1 cold + 2 hot runs a test
+python strata_manager.py benchmark flashnext --profile best --profile best-256k --prompt-tokens 32000 --prompt-tokens 200000
 python strata_manager.py benchmark deepseek --no-decode --concurrency 1 --concurrency 2
 python strata_manager.py settings deepseek --profile full   # full command, engine args, env
 python strata_manager.py tokens [--poll]
@@ -368,7 +412,8 @@ python strata_manager.py apikey [new|show|rename|revoke NAME]
 python strata_manager.py parallel [MODEL N|default] [--default N] [--now]
 python strata_manager.py doctor
 python strata_manager.py update [--check] [--install] [--ref TAG] [--verify]
-python strata_manager.py engines [check|stage ENGINE|promote OLD NEW|rollback [MODEL...]]
+python strata_manager.py engines [check|stage ENGINE|promote OLD NEW|rollback [MODEL...]|remove ENGINE...|prune]
+python strata_manager.py history [diff N|restore N]       # earlier registry versions
 python strata_manager.py router install|uninstall|start|stop|restart|status|logs
 python strata_manager.py --version
 ```
@@ -386,6 +431,7 @@ model with its default profile, unloaded, as the boot slot.
 ```
 $STRATA_MGR_DIR/                  (default /srv/strata/manager, owned by the service account)
   models.json     registry          groups.json   group slots + boot slot
+  history/        the registry versions changes replaced (`history`)
   configs/        base run configs   run/          generated run configs
   state.json      the router's state (served, profile, pin, hold)
   tokens.json     token history      bench/        benchmark results
@@ -429,8 +475,8 @@ The registry in `examples/` is this box's, with paths moved to `/srv`:
 DeepSeek-V4.1-Flash UD-Q8_K_XL on strata-dsv41 (tp 2, 128K, `prod-1m`
 profile for 1M), GLM-5.3-Flash Maya-M on Project Maya (64K, `maya-m-1m`),
 Qwen3.8-Flash-Next UD-Q4_K_XL on Strata 0.2.22 with DFlash2 drafting and GPU1
-as an NVLink peer expert tier (64K, plus a separate 256K model so a client
-picks the window by name). Base PCIe 3.0 x8 per card, 500 GB RAM.
+as an NVLink peer expert tier (64K, plus a `best-256k` profile with its own
+name and port so a client picks the window by name). Base PCIe 3.0 x8 per card, 500 GB RAM.
 
 Decode, one request (tok/s, code / chat / agent):
 

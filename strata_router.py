@@ -37,7 +37,6 @@ import os
 import pwd
 import secrets
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -429,6 +428,14 @@ class TokenBook:
 # =============================================================================
 # BACKENDS
 # =============================================================================
+class _Waiter:
+    """A request waiting for its model: since when, and the profile it named (None: the model's own profile)."""
+    __slots__ = ("since", "profile")
+
+    def __init__(self, profile: str | None):
+        self.since, self.profile = time.monotonic(), profile
+
+
 class Backend:
     def __init__(self, key: str):
         self.key = key
@@ -439,17 +446,18 @@ class Backend:
         self.proc_profile = ""
         self.proc_started = 0.0
         self.inflight = 0
-        self.waiters: list[float] = []
+        self.waiters: list[_Waiter] = []
         self.last_used = time.time()
         self.loaded_since = 0.0
         self.state = "off"
         self.note = ""
         self.error = ""
         self.fail_until = 0.0
+        self.fail_profile = ""           # the profile whose load failed (refused until fail_until)
         self.respawn_at = 0.0
         self.respawn_delay = 5.0
         self.last_exit: int | None = None
-        self.listener: ProxyServer | None = None
+        self.listeners: dict[str | None, ProxyServer] = {}   # None: the model's port; else that profile's own
         self.listen_error = ""
         self.live: dict = {}
         self.spawned_parallel: int | None = None
@@ -474,6 +482,7 @@ class Router:
         self.tokens = TokenBook()
         self.token = self._control_token()
         self.ctx_cache: dict[tuple[str, str], int | None] = {}   # (model, profile) -> --max-context
+        self.label_cache: dict[tuple[str, str], tuple[str, str]] = {}
         need_key = bool(self.rs.get("require_api_key", True))
         self.keys = ClientKeys(need_key)
         self.backend_key = sr.backend_key() if need_key else ""
@@ -561,8 +570,18 @@ class Router:
     def lazy(self, b: Backend) -> bool:
         return self.api(b) == "strata"
 
+    def run_profile(self, b: Backend) -> str:
+        """The profile b's frontend runs (its own profile when none runs, or the one it ran is gone)."""
+        p = b.proc_profile if self.proc_alive(b) else ""
+        return p if p in self.model(b)["profiles"] else b.profile
+
     def idle_unload_s(self, b: Backend) -> float:
-        return sr.idle_unload_for(self.reg, b.key, b.profile)
+        return sr.idle_unload_for(self.reg, b.key, self.run_profile(b))
+
+    def ports(self, b: Backend) -> dict[str | None, int]:
+        """b's public ports: None for the model's own, and each profile that has a port of its own."""
+        m = self.model(b)
+        return {None: int(m["port"]), **{pn: int(p["port"]) for pn, p in m["profiles"].items() if p.get("port")}}
 
     # ---------------------------------------------------------------- listeners
     def start_listeners(self) -> None:
@@ -575,32 +594,39 @@ class Router:
                 self.open_listener(b)
 
     def open_listener(self, b: Backend) -> bool:
-        if b.listener:
-            return True
-        port = int(self.model(b)["port"])
-        try:
-            srv = ProxyServer((self.rs["host"], port), self, b)
-        except OSError as e:
-            if b.listen_error != str(e):
-                log(f"{b.key}: cannot listen on :{port}: {e} (retrying)")
-            b.listen_error = str(e)
-            return False
-        b.listener, b.listen_error = srv, ""
-        threading.Thread(target=srv.serve_forever, daemon=True, name=f"port-{port}").start()
-        log(f"{b.key}: listening on {self.rs['host']}:{port}")
-        return True
+        """Open b's ports that are not open yet (the model's, and its profiles' own); False if one failed."""
+        errs = []
+        for prof, port in self.ports(b).items():
+            if prof in b.listeners:
+                continue
+            try:
+                srv = ProxyServer((self.rs["host"], port), self, b, prof)
+            except OSError as e:
+                errs.append(f":{port} {e}")
+                continue
+            b.listeners[prof] = srv
+            threading.Thread(target=srv.serve_forever, daemon=True, name=f"port-{port}").start()
+            log(f"{b.key}: listening on {self.rs['host']}:{port}" + (f" (profile {prof})" if prof else ""))
+        err = "; ".join(errs)
+        if err and err != b.listen_error:
+            log(f"{b.key}: cannot listen on {err} (retrying)")
+        b.listen_error = err
+        return not err
 
-    def close_listener(self, b: Backend) -> None:
-        srv, b.listener = b.listener, None
-        if srv:
-            threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
+    def close_listener(self, b: Backend, prof: str | None = ..., /) -> None:
+        """Close all of b's ports, or the one of `prof` (None: the model's own)."""
+        for p in list(b.listeners) if prof is ... else [prof]:
+            srv = b.listeners.pop(p, None)
+            if srv:
+                threading.Thread(target=lambda s=srv: (s.shutdown(), s.server_close()), daemon=True).start()
 
     # ---------------------------------------------------------------- processes
     def proc_alive(self, b: Backend) -> bool:
         return b.proc is not None and b.proc.poll() is None
 
-    def spawn(self, b: Backend) -> None:
-        """Start the model's frontend (not loading it, for a lazy engine)."""
+    def spawn(self, b: Backend, profile: str | None = None) -> None:
+        """Start the model's frontend under `profile` (default: its own), not loading it for a lazy engine."""
+        prof = profile or b.profile
         m, e = self.model(b), self.engine(b)
         port = int(m["backend_port"])
         for pid in pids_listening(port):          # a frontend left behind by an earlier router
@@ -610,17 +636,17 @@ class Router:
                 kill_tree(pid, 20)
             else:
                 raise Busy(f"backend port {port} is held by pid {pid} ({cmd[:80]})", 60)
-        cfg = sr.build_run_config(b.key, m, b.profile, self.rs["allowed_hosts"], self.backend_key, reg=self.reg)
-        self.note_context(b, cfg)                # a base config edited since: this start reports the new one
-        b.spawned_parallel = self.parallel_of(b)  # what this frontend runs with (a registry edit applies at its restart)
+        cfg = sr.build_run_config(b.key, m, prof, self.rs["allowed_hosts"], self.backend_key, reg=self.reg)
+        self.note_context(b, cfg, prof)          # a base config edited since: this start reports the new one
+        b.spawned_parallel = self.parallel_of(b, prof)   # what it runs with (a registry edit applies at its restart)
         path = sr.run_config_path(b.key)
         sr.write_json(path, cfg, 0o600)          # it holds the API key
-        argv = sr.frontend_argv(self.reg, b.key, b.profile, path)
+        argv = sr.frontend_argv(self.reg, b.key, prof, path)
         env = sr.frontend_env(self.reg, b.key)
         logp = sr.frontend_log_path(b.key)
         _rotate(logp)
         logf = open(logp, "a", buffering=1)
-        logf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {b.key} profile {b.profile} ===\n"
+        logf.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {b.key} profile {prof} ===\n"
                    f"$ {' '.join(argv)}\n\n")
         kw = {}
         if self.uid == 0 and sr.RUN_USER != "root":   # run by hand as root: still serve as the service account
@@ -631,9 +657,9 @@ class Router:
                                       stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, **kw)
         finally:
             logf.close()
-        b.proc_profile, b.proc_started = b.profile, time.time()
+        b.proc_profile, b.proc_started = prof, time.time()
         b.last_exit = None
-        log(f"{b.key}: frontend started, pid {b.proc.pid}, profile {b.profile}")
+        log(f"{b.key}: frontend started, pid {b.proc.pid}, profile {prof}")
 
     def wait_http(self, b: Backend, timeout: float, need_loaded: bool = False) -> None:
         port = int(self.model(b)["backend_port"])
@@ -709,35 +735,42 @@ class Router:
         return bool(self.hold_until)
 
     def _others_waiting(self, b: Backend) -> bool:
-        return any(o.waiters for o in self.backends.values() if o is not b)
+        """Requests wait for another model, or for another profile of b than the one it runs."""
+        return any(o is not b or (w.profile or o.profile) != b.proc_profile
+                   for o in self.backends.values() for w in o.waiters)
 
-    def _next_candidate(self) -> Backend | None:
+    def _next_candidate(self) -> tuple[Backend, str] | None:
+        """(model, profile) of the longest-waiting request the GPUs do not serve as they are."""
         best = None
         for o in self.backends.values():
-            if o is self.owner or not o.waiters:
-                continue
-            if best is None or min(o.waiters) < min(best.waiters):
-                best = o
-        return best
+            for w in o.waiters:
+                want = w.profile or o.profile
+                if o is self.owner and o.proc_profile == want:
+                    continue
+                if best is None or w.since < best[0]:
+                    best = (w.since, o, want)
+        return (best[1], best[2]) if best else None
 
-    def acquire(self, b: Backend, timeout: float | None = None) -> None:
-        """Block until `b` owns the GPUs and is loaded, then count one request in flight on it."""
+    def acquire(self, b: Backend, timeout: float | None = None, profile: str | None = None) -> None:
+        """Block until `b` owns the GPUs, loaded under `profile` (None: its own profile), then count one request
+        in flight on it. Another profile of the loaded model is a swap like another model."""
         timeout = float(self.rs["queue_timeout_s"]) if timeout is None else timeout
         deadline = time.monotonic() + timeout
         with self.cv:
-            mark = time.monotonic()
-            b.waiters.append(mark)
+            w = _Waiter(profile)
+            b.waiters.append(w)
             try:
                 while True:
+                    want = profile or b.profile
                     if not b.enabled:
                         raise Busy(f"{b.key} is stopped (strata_manager.py start {b.key})", 0)
                     if self.held():
                         left = int(self.hold_until - time.time())
                         raise Busy(f"the GPUs are on hold ({self.hold_reason or 'strata_manager.py hold'}); "
                                    f"{left}s left", min(max(left, 5), 600))
-                    if time.time() < b.fail_until:
-                        raise Busy(f"{b.key} failed to load: {b.error}", int(b.fail_until - time.time()) + 1)
-                    if self.owner is b and self.swapping is None:
+                    if time.time() < b.fail_until and b.fail_profile == want:
+                        raise Busy(f"{b.key} ({want}) failed to load: {b.error}", int(b.fail_until - time.time()) + 1)
+                    if self.owner is b and self.swapping is None and b.proc_profile == want:
                         if (b.pinned or not self._others_waiting(b)
                                 or time.monotonic() - self.owner_since < float(self.rs["swap_grace_s"])):
                             b.inflight += 1
@@ -747,14 +780,14 @@ class Router:
                     elif self.swapping is None:
                         own = self.owner
                         if own is not None and own.pinned:
-                            raise Busy(f"{own.key} holds the GPUs and is pinned (keepalive); "
+                            raise Busy(f"{own.key} ({own.proc_profile}) holds the GPUs and is pinned (keepalive); "
                                        f"`strata_manager.py keepalive {own.key} --off` releases it", 60)
-                        if self._next_candidate() is b and (own is None or own.inflight == 0):
+                        if self._next_candidate() == (b, want) and (own is None or own.inflight == 0):
                             self.swapping = b.key
                             err = None
                             self.cv.release()
                             try:
-                                self._switch(own, b)
+                                self._switch(own, b, want)
                             except Exception as e:  # noqa: BLE001 -- every failure becomes a 503 for this model
                                 err = e
                             finally:
@@ -765,7 +798,8 @@ class Router:
                                 b.error = str(err)
                                 b.state = "error"
                                 b.fail_until = time.time() + float(self.rs["fail_backoff_s"])
-                                log(f"{b.key}: load failed: {err}")
+                                b.fail_profile = want
+                                log(f"{b.key} ({want}): load failed: {err}")
                                 if not isinstance(err, Busy):
                                     log(traceback.format_exc())
                                 raise err if isinstance(err, Busy) else Busy(str(err), 30)
@@ -776,7 +810,7 @@ class Router:
                                    f"(owner: {self.owner.key if self.owner else 'none'})", 30)
                     self.cv.wait(min(left, 2.0))
             finally:
-                b.waiters.remove(mark)
+                b.waiters.remove(w)
 
     def release(self, b: Backend) -> None:
         with self.cv:
@@ -785,11 +819,13 @@ class Router:
             b.last_metrics = 0.0                   # the monitor reads its counters on its next pass
             self.cv.notify_all()
 
-    def _switch(self, old: Backend | None, new: Backend) -> None:
-        """Make `new` the loaded model (called with swapping set, without the lock)."""
+    def _switch(self, old: Backend | None, new: Backend, want: str) -> None:
+        """Make `new` the loaded model under profile `want` (called with swapping set, without the lock). `old`
+        may be `new` itself under another profile: it unloads, and its frontend restarts with `want`."""
         t0 = time.monotonic()
-        if old is not None and old is not new:
-            log(f"swap: {old.key} -> {new.key}")
+        if old is not None and (old is not new or old.proc_profile != want):
+            log(f"swap: {old.key} -> {new.key}" if old is not new
+                else f"{new.key}: profile {old.proc_profile} -> {want}")
             self._unload(old)
             with self.cv:
                 if self.owner is old:
@@ -798,11 +834,11 @@ class Router:
         self._wait_gpus(new)
         new.error = ""
         with new.plock:
-            if not self.proc_alive(new) or new.proc_profile != new.profile:
+            if not self.proc_alive(new) or new.proc_profile != want:
                 if self.proc_alive(new):
                     self.stop_proc(new)
                 new.state = "starting"
-                self.spawn(new)
+                self.spawn(new, want)
         if self.lazy(new):
             self.wait_http(new, 180)
         new.state = "loading"
@@ -828,7 +864,7 @@ class Router:
             self.owner, self.owner_since = new, time.monotonic()
             new.state, new.loaded_since, new.last_used = "loaded", time.time(), time.time()
             new.fail_until = 0.0
-        log(f"{new.key}: loaded ({new.profile}) in {time.monotonic() - t0:.0f}s")
+        log(f"{new.key}: loaded ({want}) in {time.monotonic() - t0:.0f}s")
 
     def _unload(self, b: Backend, reason: str = "") -> None:
         """Give the GPUs back: the frontend's unload, else stop its process."""
@@ -923,8 +959,8 @@ class Router:
                 raise Busy("the router is stopping", 30)
 
     # ---------------------------------------------------------------- control operations
-    def op_load(self, b: Backend) -> None:
-        self.acquire(b)
+    def op_load(self, b: Backend, profile: str | None = None) -> None:
+        self.acquire(b, profile=profile)
         self.release(b)
 
     def op_unload(self, b: Backend | None, force: bool = False, reason: str = "") -> str:
@@ -1003,43 +1039,54 @@ class Router:
         if was_owner and b.enabled:
             threading.Thread(target=self._bg_load, args=(b,), daemon=True).start()
 
-    def _bg_load(self, b: Backend) -> None:
+    def _bg_load(self, b: Backend, profile: str | None = None) -> None:
         try:
-            self.op_load(b)
+            self.op_load(b, profile)
         except Busy as e:
             log(f"{b.key}: background load: {e}")
 
-    def parallel_of(self, b: Backend) -> int:
-        """Requests at once b's engine is asked for under its current profile (the engine may run fewer:
+    def parallel_of(self, b: Backend, profile: str | None = None) -> int:
+        """Requests at once b's engine is asked for under `profile` (default: its own; the engine may run fewer:
         live.parallel says what a Strata engine took)."""
         try:
-            return sr.parallel_for(self.reg, b.key, b.profile)
+            return sr.parallel_for(self.reg, b.key, profile or b.profile)
         except (sr.RegistryError, KeyError):
             return 1
 
-    def context_of(self, b: Backend) -> int | None:
-        """The context window b's current profile runs with (its --max-context), cached per profile."""
-        ck = (b.key, b.profile)
+    def context_of(self, b: Backend, profile: str | None = None) -> int | None:
+        """The context window of b under `profile` (default: its own), its --max-context; cached per profile."""
+        ck = (b.key, profile or b.profile)
         if ck not in self.ctx_cache:
             try:
-                self.note_context(b, sr.build_run_config(b.key, self.model(b), b.profile))
+                self.note_context(b, sr.build_run_config(b.key, self.model(b), ck[1]), ck[1])
             except (sr.RegistryError, OSError, ValueError):
                 self.ctx_cache[ck] = None
         return self.ctx_cache.get(ck)
 
-    def note_context(self, b: Backend, cfg: dict) -> None:
+    def note_context(self, b: Backend, cfg: dict, profile: str) -> None:
         v = sr.get_arg(cfg.get("args") or [], "--max-context")
-        self.ctx_cache[(b.key, b.profile)] = int(v) if isinstance(v, str) and v.isdigit() else None
+        self.ctx_cache[(b.key, profile)] = int(v) if isinstance(v, str) and v.isdigit() else None
 
-    def model_entry(self, b: Backend) -> dict:
-        """b as an OpenAI /v1/models entry, with the context fields clients size their prompts by."""
+    def label_of(self, b: Backend, profile: str) -> tuple[str, str]:
+        """(the model it runs, its quant) for b under `profile`, cached until the registry reloads."""
+        ck = (b.key, profile)
+        if ck not in self.label_cache:
+            self.label_cache[ck] = (sr.profile_weights(self.reg, b.key, profile),
+                                    sr.profile_quant(self.reg, b.key, profile))
+        return self.label_cache[ck]
+
+    def model_entry(self, b: Backend, profile: str | None = None) -> dict:
+        """b (or one of its named profiles) as an OpenAI /v1/models entry, with the context fields clients size
+        their prompts by."""
         m = self.model(b)
-        mid = sr.model_names(b.key, m)[0]
-        d = {"id": mid, "object": "model", "created": int(self.started), "owned_by": "strata",
-             "name": m.get("name", b.key), "aliases": sr.model_names(b.key, m)[1:],
-             "status": {"value": "loaded" if self.owner is b else "unloaded"},
-             "port": m["port"], "profile": b.profile}
-        ctx = self.context_of(b)
+        prof = profile or b.profile
+        names = sr.profile_names(m, profile) if profile else sr.model_names(b.key, m)
+        d = {"id": names[0], "object": "model", "created": int(self.started), "owned_by": "strata",
+             "name": m.get("name", b.key) + (f" [{profile}]" if profile else ""), "aliases": names[1:],
+             "status": {"value": "loaded" if self.owner is b and self.run_profile(b) == prof else "unloaded"},
+             "port": self.ports(b).get(profile, m["port"]), "profile": prof}
+        d["weights"], d["quant"] = self.label_of(b, prof)
+        ctx = self.context_of(b, prof)
         if ctx:
             d.update({"max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
                       "meta": {"n_ctx": ctx}})
@@ -1048,28 +1095,36 @@ class Router:
     def op_reload_registry(self) -> list[str]:
         reg = sr.load_registry()
         notes = []
+        # Models gone from the registry are disabled (unloaded, listener closed) while the OLD registry is still
+        # live: op_disable looks the model up, and doing it after the swap raised KeyError half-way through,
+        # leaving a backend with no registry entry that broke every status call.
         with self.cv:
+            gone = [k for k in self.backends if k not in reg["models"]]
+        for k in gone:
+            self.op_disable(self.backends[k])
+        with self.cv:
+            for k in gone:
+                self.backends.pop(k, None)
+                notes.append(f"removed {k}")
             self.reg, self.rs = reg, sr.router_settings(reg)
             self.ctx_cache.clear()
+            self.label_cache.clear()
             for k in reg["models"]:
                 if k not in self.backends:
                     nb = Backend(k)
                     nb.profile = reg["models"][k]["default_profile"]
                     self.backends[k] = nb
                     notes.append(f"added {k} (stopped; `start {k}` serves it)")
-            gone = [k for k in self.backends if k not in reg["models"]]
-        for k in gone:
-            b = self.backends[k]
-            self.op_disable(b)
-            del self.backends[k]
-            notes.append(f"removed {k}")
         for b in self.backends.values():
             if b.profile not in reg["models"][b.key]["profiles"]:
                 notes.append(f"{b.key}: profile {b.profile} is gone; now {reg['models'][b.key]['default_profile']}")
                 b.profile = reg["models"][b.key]["default_profile"]
-            if b.listener and b.listener.server_address[1] != int(reg["models"][b.key]["port"]):
-                self.close_listener(b)
-                notes.append(f"{b.key}: port changed")
+            want = self.ports(b)
+            for prof, srv in list(b.listeners.items()):
+                if want.get(prof) != srv.server_address[1]:
+                    self.close_listener(b, prof)
+                    notes.append(f"{b.key}: closed :{srv.server_address[1]}"
+                                 + (f" ({b.key}/{prof} now :{want[prof]})" if prof in want else ""))
             if b.enabled:
                 self.open_listener(b)
         self.save_state()
@@ -1091,7 +1146,7 @@ class Router:
     def _monitor_once(self) -> None:
         now = time.time()
         for b in list(self.backends.values()):
-            if b.enabled and not b.listener:
+            if b.enabled and len(b.listeners) < len(self.ports(b)):
                 self.open_listener(b)
             if b.proc is not None and b.proc.poll() is not None:
                 code = b.proc.returncode
@@ -1164,6 +1219,8 @@ class Router:
                 "engine": m["engine"], "port": m["port"], "backend_port": m["backend_port"],
                 "enabled": b.enabled, "profile": b.profile, "default_profile": m["default_profile"],
                 "profile_desc": sr.effective_profile(m, b.profile)["desc"],
+                "running_profile": b.proc_profile if self.proc_alive(b) else None,
+                "profile_ports": {p: port for p, port in self.ports(b).items() if p},
                 "parallel": self.parallel_of(b),
                 "parallel_running": b.spawned_parallel if self.proc_alive(b) else None,
                 "profiles": list(m["profiles"]), "pinned": b.pinned, "state": st, "note": b.note,
@@ -1176,7 +1233,7 @@ class Router:
                 "idle_unload_s": idle,
                 "idle_left_s": (max(0, int(idle - (now - b.last_used)))
                                 if self.owner is b and idle > 0 and not b.pinned and not b.inflight else None),
-                "listening": b.listener is not None, "listen_error": b.listen_error,
+                "listening": None in b.listeners, "listen_error": b.listen_error,
                 "live": b.live, "gpus": m.get("gpus"),
             }
         return {
@@ -1246,9 +1303,10 @@ class ProxyServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
 
-    def __init__(self, addr, router: Router, backend: Backend | None):
+    def __init__(self, addr, router: Router, backend: Backend | None, profile: str | None = None):
         self.router = router
-        self.backend = backend
+        self.backend = backend            # None: the router port (the request's "model" picks)
+        self.profile = profile            # a profile's own port: requests here run that profile
         super().__init__(addr, Handler)
 
     def handle_error(self, request, client_address) -> None:
@@ -1374,7 +1432,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _handle(self):
         router = self.server.router
         path = urlsplit(self.path).path.rstrip("/") or "/"
-        b = self.server.backend
+        b, prof = self.server.backend, self.server.profile
         # The key is checked on the headers alone: a client without one never gets its body read.
         self.authed = router.keys.enabled and self._client_key() is not None
         if router.keys.enabled and not self.authed and self._needs_key(path):
@@ -1409,15 +1467,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self._models_list(path)
                 if path.startswith(("/v1/models/", "/models/")) and self.command in ("GET", "HEAD"):
                     name = unquote(path.split("/models/", 1)[1])
-                    key = sr.find_model(router.reg, name)
-                    if key is None or not router.backends[key].enabled:
+                    hit = sr.find_target(router.reg, name)
+                    if hit is None or not router.backends[hit[0]].enabled:
                         return self._send_json(404, {"type": "error", "error": {
                             "type": "not_found_error", "code": "model_not_found", "message": f"no model {name!r}"}})
-                    return self._send_json(200, router.model_entry(router.backends[key]))
-                b = self._pick_backend(body)
-                if b is None:
+                    return self._send_json(200, router.model_entry(router.backends[hit[0]], hit[1]))
+                picked = self._pick_backend(body)
+                if picked is None:
                     return
-            return self._proxy(b, path, body)
+                b, prof = picked
+            elif prof is None:
+                prof = self._profile_named(b, body)
+            return self._proxy(b, path, body, prof)
         except Busy as e:
             self._send_busy(e)
         except (BrokenPipeError, ConnectionResetError):
@@ -1433,37 +1494,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
         origin = (self.headers.get("Origin") or "").rstrip("/")
         return bool(origin) and origin.split("://", 1)[-1] != self.headers.get("Host", "")
 
-    def _pick_backend(self, body: bytes | None) -> Backend | None:
-        router = self.server.router
-        name = ""
+    def _model_name(self, body: bytes | None) -> str:
+        """The request's "model": from a JSON body, else ?model=."""
         if body:
             try:
                 doc = json.loads(body)
-                if isinstance(doc, dict):
-                    name = str(doc.get("model") or "")
+                if isinstance(doc, dict) and doc.get("model"):
+                    return str(doc["model"])
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
-        if not name:
-            name = (parse_qs(urlsplit(self.path).query).get("model") or [""])[0]
+        return (parse_qs(urlsplit(self.path).query).get("model") or [""])[0]
+
+    def _profile_named(self, b: Backend, body: bytes | None) -> str | None:
+        """On a model's own port: the profile the request names by one of its profile names (else None)."""
+        m = self.server.router.model(b)
+        if not any(p.get("names") for p in m["profiles"].values()):
+            return None
+        hit = sr.find_target(self.server.router.reg, self._model_name(body))
+        return hit[1] if hit and hit[0] == b.key else None
+
+    def _pick_backend(self, body: bytes | None) -> tuple[Backend, str | None] | None:
+        """The router port's (model, profile) for the request; None after answering an error."""
+        router = self.server.router
+        name = self._model_name(body)
         if name:
-            key = sr.find_model(router.reg, name)
-            if key is None:
-                avail = [sr.model_names(k, m)[0] for k, m in router.reg["models"].items()
-                         if router.backends[k].enabled]
+            hit = sr.find_target(router.reg, name)
+            if hit is None:
+                avail = [n for k, m in router.reg["models"].items() if router.backends[k].enabled
+                         for n in [sr.model_names(k, m)[0]] + [sr.profile_names(m, p)[0] for p in m["profiles"]
+                                                               if sr.profile_names(m, p)]]
                 self._send_json(404, {"type": "error", "error": {
                     "type": "not_found_error", "code": "model_not_found",
                     "message": f"no model {name!r} here; this router serves: {', '.join(avail)}"}})
                 return None
-            return router.backends[key]
-        if router.owner is not None:
-            return router.owner
+            return router.backends[hit[0]], hit[1]
+        own = router.owner
+        if own is not None:
+            return own, router.run_profile(own)              # no name: the loaded model, as it runs
         dm = router.rs.get("default_model") or ""
-        key = sr.find_model(router.reg, dm) if dm else None
-        if key is None:
+        hit = sr.find_target(router.reg, dm) if dm else None
+        if hit is None:
             self._send_json(400, {"type": "error", "error": {
                 "type": "invalid_request_error", "message": "name a model (\"model\": ...); GET /v1/models lists them"}})
             return None
-        return router.backends[key]
+        return router.backends[hit[0]], hit[1]
 
     def _models_list(self, path: str) -> None:
         router = self.server.router
@@ -1472,10 +1546,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not b.enabled:
                 continue
             m = router.model(b)
-            mid = sr.model_names(k, m)[0]
-            data.append(router.model_entry(b))
-            tags.append({"name": mid, "model": mid, "modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                         "size": 0, "details": {"family": m.get("name", k)}})
+            for prof in [None] + [p for p in m["profiles"] if sr.profile_names(m, p)]:
+                e = router.model_entry(b, prof)
+                data.append(e)
+                tags.append({"name": e["id"], "model": e["id"], "modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                             "size": 0, "details": {"family": m.get("name", k), "quantization_level": e["quant"]}})
         if path == "/api/tags":
             return self._send_json(200, {"models": tags})
         self._send_json(200, {"object": "list", "data": data})
@@ -1543,12 +1618,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             router.op_disable(b)
             return self._send_json(200, {"ok": True})
         if op == "load":
+            prof = req.get("profile") or None
+            if prof and prof not in router.model(b)["profiles"]:
+                return self._send_json(400, {"error": {"message": f"{b.key} has no profile {prof!r}"}})
             if not b.enabled:
                 router.op_enable(b)
             if req.get("wait", True):
-                router.op_load(b)
+                router.op_load(b, prof)
             else:
-                threading.Thread(target=router._bg_load, args=(b,), daemon=True).start()
+                threading.Thread(target=router._bg_load, args=(b, prof), daemon=True).start()
             return self._send_json(200, {"ok": True, "owner": router.owner.key if router.owner else None})
         if op == "unload":
             r = router.op_unload(b, force=bool(req.get("force")))
@@ -1590,7 +1668,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._send_json(404, {"error": {"message": f"unknown control op {op!r}"}})
 
     # ------------------------------------------------------------ the proxy
-    def _proxy(self, b: Backend, path: str, body: bytes | None) -> None:
+    def _proxy(self, b: Backend, path: str, body: bytes | None, prof: str | None = None) -> None:
         router = self.server.router
         if not b.enabled:
             raise Busy(f"{b.key} is stopped", 0)
@@ -1602,8 +1680,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             r = router.op_unload(b)
             return self._send_json(200, {"status": r, "model": b.key})
         if self.command == "POST" and path in LOAD_POST:
-            router.op_load(b)
-            return self._send_json(200, {"status": "loaded", "model": b.key})
+            router.op_load(b, prof)
+            return self._send_json(200, {"status": "loaded", "model": b.key, "profile": router.run_profile(b)})
+        if self.server.profile and path in ("/v1/models", "/models") and self.command in ("GET", "HEAD"):
+            return self._send_json(200, {"object": "list", "data": [router.model_entry(b, prof)]})
         loads = self.command in ("POST", "PUT", "PATCH") and path not in NONLOAD_POST
         if not loads and not router.proc_alive(b) and b.enabled and router.lazy(b):
             # Its frontend may be starting (the router's own startup, a restart): wait for that to finish.
@@ -1622,7 +1702,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 f"Any chat request loads it, or <code>strata_manager.py load {b.key}</code>. "
                 "This page reloads every 5 s.</p>"))
         if loads:
-            router.acquire(b)
+            router.acquire(b, profile=prof)
         try:
             self._forward(b, body)
         finally:

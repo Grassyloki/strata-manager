@@ -160,11 +160,15 @@
    "profiles": {
     "maya-m": {
      "desc": "Maya-M (108 GiB) + MAYA_GLM_PCIE_SHARE=0.10, 64K ctx, Maya v1.1.81, --prefill 32768 (lab: 33-35 cold / 42-44 warm tok/s; prefill 453 @7.7K, ~780 @29K, ~1000 @57K)",
-     "config": "configs/glm/maya-m.json"
+     "config": "configs/glm/maya-m.json",
+     "quant": "Maya-M",
+     "weights": "glm-5.3f"
     },
     "maya-l": {
      "desc": "Maya-L (146 GiB) + PCIE_SHARE=0, higher quality (26 cold / 33 warm tok/s)",
-     "config": "configs/glm/maya-l.json"
+     "config": "configs/glm/maya-l.json",
+     "quant": "Maya-L",
+     "weights": "glm-5.3f"
     },
     "maya-m-fast": {
      "desc": "maya-m + MAYA_GLM_ROUTE_AFFINITY=0.2: 48-52 tok/s but LOSSY (answers change)",
@@ -206,33 +210,21 @@
      "set_args": {
       "--vram-reserve-mib": "1536"
      }
-    }
-   }
-  },
-  "flashnext-256k": {
-   "name": "Qwen3.8-Flash-Next 256K",
-   "model_id": "qwen3.8-flash-next-256k",
-   "aliases": [
-    "flashnext-256k",
-    "flash-next-256k",
-    "qwen3.8-256k"
-   ],
-   "engine": "strata-0222",
-   "port": 10133,
-   "backend_port": 10155,
-   "gpus": [
-    0,
-    1
-   ],
-   "default_profile": "best",
-   "profiles": {
-    "best": {
+    },
+    "best-256k": {
      "desc": "Flash-Next best with a 256K context (the KV cache takes VRAM from the expert cache)",
-     "config": "configs/flashnext/ud-q4_k_xl.json",
+     "extends": "best",
      "set_args": {
       "--max-context": "262144",
       "--vram-reserve-mib": "2048"
-     }
+     },
+     "names": [
+      "qwen3.8-flash-next-256k",
+      "flashnext-256k",
+      "flash-next-256k",
+      "qwen3.8-256k"
+     ],
+     "port": 10133
     }
    }
   }

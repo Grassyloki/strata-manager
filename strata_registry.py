@@ -106,6 +106,7 @@ RUN_HOME = _env("STRATA_MGR_RUN_HOME", os.path.join(STRATA_ROOT, "home"))
 ROUTER_LOG = os.path.join(LOG_DIR, "router.log")
 
 GROUP_SLOTS = 8
+HISTORY_KEEP = 100                 # registry versions kept in MGR_DIR/history (save_registry)
 
 # Paths in the registry are relative to MGR_DIR unless absolute.
 def resolve(path: str) -> str:
@@ -161,8 +162,57 @@ def load_registry(path: str = REGISTRY_FILE) -> dict:
 
 
 def save_registry(reg: dict, path: str = REGISTRY_FILE) -> None:
+    """Validate and write the registry; the version it replaces goes to HISTORY_DIR (see keep_history)."""
     validate(reg)
-    write_json(path, reg)
+    text = json.dumps(reg, indent=1) + "\n"
+    keep_history(path, text)
+    _atomic_write(path, text, 0o644)
+
+
+def keep_history(path: str, new_text: str = "", old: str | None = None) -> str:
+    """Copy the file at `path` (or `old`, its text before an edit made elsewhere) into the history folder beside it
+    as it is replaced by `new_text` (nothing when missing or unchanged), keeping the newest HISTORY_KEEP copies.
+    Returns the copy's path, or ""."""
+    if old is None:
+        try:
+            with open(path) as f:
+                old = f.read()
+        except OSError:
+            return ""
+    if old == new_text:
+        return ""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    n = max((k[1] + 1 for k, _ in _history_entries(path) if k[0] == stamp), default=0)
+    dst = os.path.join(os.path.dirname(path), "history", f"{stem}-{stamp}" + (f"-{n}" if n else "") + ".json")
+    _atomic_write(dst, old, 0o644)
+    for _, old_copy in _history_entries(path)[HISTORY_KEEP:]:
+        try:
+            os.remove(old_copy)
+        except OSError:
+            pass
+    return dst
+
+
+def _history_entries(path: str) -> list[tuple[tuple[str, int], str]]:
+    """((time stamp, number within that second), copy) of `path`'s kept copies, newest first."""
+    hist = os.path.join(os.path.dirname(path), "history")
+    stem = os.path.splitext(os.path.basename(path))[0]
+    try:
+        names = os.listdir(hist)
+    except OSError:
+        return []
+    found = []
+    for n in names:
+        m = re.fullmatch(rf"{re.escape(stem)}-(\d{{8}}-\d{{6}})(?:-(\d+))?\.json", n)
+        if m:
+            found.append(((m[1], int(m[2] or 0)), os.path.join(hist, n)))
+    return sorted(found, reverse=True)
+
+
+def history(path: str = REGISTRY_FILE) -> list[str]:
+    """The kept copies of `path`, newest first."""
+    return [p for _, p in _history_entries(path)]
 
 
 def _atomic_write(path: str, text: str, mode: int) -> None:
@@ -239,10 +289,33 @@ def validate(reg: dict) -> None:
             raise RegistryError(f"model {key!r}: default_profile {m.get('default_profile')!r} is not a profile")
         if "parallel" in m:
             _check_parallel(m["parallel"], f"model {key!r}: parallel")
-        for pn in profs:
+        for pn, p in profs.items():
             profile_chain(m, pn)          # raises on a loop or a dangling extends
-            if "parallel" in profs[pn]:
-                _check_parallel(profs[pn]["parallel"], f"{key}/{pn}: parallel")
+            if "parallel" in p:
+                _check_parallel(p["parallel"], f"{key}/{pn}: parallel")
+            if "port" in p:
+                pp = p["port"]
+                if isinstance(pp, bool) or not isinstance(pp, int) or not 1024 <= pp <= 65535:
+                    raise RegistryError(f"{key}/{pn}: port must be a port number")
+                if pp in ports:
+                    raise RegistryError(f"{key}/{pn}: port {pp} is already used by {ports[pp]}")
+                ports[pp] = f"{key}/{pn}"
+            if not isinstance(p.get("names", []), list) or not all(isinstance(n, str) and n.strip()
+                                                                   for n in p.get("names", [])):
+                raise RegistryError(f'{key}/{pn}: names must be a list like ["model-256k"]')
+            if not isinstance(p.get("quant", ""), str):
+                raise RegistryError(f'{key}/{pn}: quant must be text, e.g. "UD-Q4_K_XL"')
+            if not isinstance(p.get("weights", ""), str):
+                raise RegistryError(f'{key}/{pn}: weights must be text, e.g. "deepseek-v4.1f-1214"')
+    # A profile's names pick that profile: each may mean only one thing.
+    taken = {n.lower(): key for key, m in models.items() for n in model_names(key, m)}
+    for key, m in models.items():
+        for pn, p in (m.get("profiles") or {}).items():
+            for n in p.get("names", []):
+                other = taken.get(n.lower())
+                if other is not None:
+                    raise RegistryError(f"{key}/{pn}: the name {n!r} is already {other}'s")
+                taken[n.lower()] = f"{key}/{pn}"
 
 
 def _check_parallel(v, what: str) -> None:
@@ -263,8 +336,20 @@ def model_names(key: str, m: dict) -> list[str]:
     return out
 
 
-def find_model(reg: dict, name: str) -> str | None:
-    """The model key a request's "model" means, or None.
+def profile_names(m: dict, profile: str) -> list[str]:
+    """The names that pick this profile of the model (its own "names"; not inherited through extends)."""
+    return list(((m.get("profiles") or {}).get(profile) or {}).get("names") or [])
+
+
+def request_name(key: str, m: dict, profile: str | None = None) -> str:
+    """The name to send for the model, or for one of its profiles when that profile has names of its own."""
+    names = profile_names(m, profile) if profile else []
+    return names[0] if names else model_names(key, m)[0]
+
+
+def find_target(reg: dict, name: str) -> tuple[str, str | None] | None:
+    """(model key, profile) a request's "model" means, or None. The profile is None for the model's own names
+    (whatever profile it is set to) and the profile for one of a profile's "names".
 
     Case-insensitive; an Ollama-style ":tag" and a "provider/" prefix are
     tried off as well, so "strata/deepseek-v4.1-flash:latest" still lands."""
@@ -279,8 +364,17 @@ def find_model(reg: dict, name: str) -> str | None:
     for t in tries:
         for key, m in (reg.get("models") or {}).items():
             if t in (n.lower() for n in model_names(key, m)):
-                return key
+                return key, None
+            for pn in m.get("profiles") or {}:
+                if t in (n.lower() for n in profile_names(m, pn)):
+                    return key, pn
     return None
+
+
+def find_model(reg: dict, name: str) -> str | None:
+    """The model key a request's "model" means (a profile's name means its model), or None."""
+    hit = find_target(reg, name)
+    return hit[0] if hit else None
 
 
 # =============================================================================
@@ -348,10 +442,14 @@ def get_arg(args: list[str], flag: str):
 def effective_profile(m: dict, name: str) -> dict:
     """The profile with its chain folded in: config, set_args, env, server_args."""
     out = {"config": "", "set_args": {}, "env": {}, "server_args": [], "desc": "", "idle_unload_s": None,
-           "parallel": None}
+           "parallel": None, "quant": "", "weights": ""}
     for p in profile_chain(m, name):
         if p.get("config"):
             out["config"] = p["config"]
+            out["quant"] = out["weights"] = ""     # another base config: what it inherited may not hold
+        for k in ("quant", "weights"):
+            if p.get(k):
+                out[k] = p[k]
         out["set_args"].update(p.get("set_args") or {})
         out["env"].update(p.get("env") or {})
         out["server_args"] += list(p.get("server_args") or [])
@@ -380,6 +478,94 @@ def parallel_source(reg: dict, key: str, profile: str) -> str:
     if effective_profile(m, profile)["parallel"] is not None:
         return "profile"
     return "model" if m.get("parallel") is not None else "default"
+
+
+# A quant in a model file's or pack's name: UD-Q4_K_XL, Q8_0, IQ3_XXS (also written iq3xxs), BF16, MXFP4 ...
+_QUANT_RE = re.compile(r"(?<![a-z0-9])(ud[-_])?(i?q[1-8])((?:_?(?:xxs|xs|nl|xl|k|s|m|l|0|1))*)(?![a-z0-9])"
+                       r"|(?<![a-z0-9])(bf16|f16|f32|mxfp4|mxfp8|nvfp4|fp8)(?![a-z0-9])", re.I)
+_QUANT_PART = re.compile(r"_?(xxs|xs|nl|xl|k|s|m|l|0|1)", re.I)
+MODEL_FILE_ARGS = ("--native", "--model", "-m", "--gguf", "--pack", "--glm-pack")   # first one that names a quant
+
+
+def quant_of(path: str) -> str:
+    """The quant a model file's or pack folder's name says, e.g. "UD-Q8_K_XL" for .../dsv41-ud-q8_k_xl ("": none)."""
+    m = _QUANT_RE.search(os.path.basename(path.rstrip("/")))
+    if not m:
+        return ""
+    if m.group(4):
+        return m.group(4).upper()
+    parts = [p.upper() for p in _QUANT_PART.findall(m.group(3) or "")]
+    return ("UD-" if m.group(1) else "") + "_".join([m.group(2).upper()] + parts)
+
+
+def profile_args(reg: dict, key: str, profile: str) -> list[str]:
+    """The engine args the profile runs with (base config, engine defaults, set_args), without building the whole
+    run config ([] when the profile or its base config is broken)."""
+    m = reg["models"][key]
+    try:
+        eff = effective_profile(m, profile)
+    except RegistryError:
+        return []
+    args = list((read_json(resolve(eff["config"]), {}) or {}).get("args") or [])
+    for flag, val in ((reg["engines"].get(m["engine"]) or {}).get("default_args") or {}).items():
+        if get_arg(args, flag) is None:
+            args = set_arg(args, flag, val)
+    for flag, val in eff["set_args"].items():
+        args = set_arg(args, flag, val)
+    return args
+
+
+def profile_context(reg: dict, key: str, profile: str) -> int | None:
+    """The profile's context window (--max-context), or None."""
+    v = get_arg(profile_args(reg, key, profile), "--max-context")
+    return int(v) if isinstance(v, str) and v.isdigit() else None
+
+
+GGUF_FILE_ARGS = ("--native", "--model", "-m", "--gguf")
+
+
+def weights_of(path: str) -> str:
+    """The model a GGUF file's name says: Qwen3.8-Flash-Next for .../Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf."""
+    name = os.path.basename(path)
+    if not name.lower().endswith(".gguf"):
+        return ""
+    name = re.sub(r"-\d{5}-of-\d{5}$", "", name[:-5])
+    m = _QUANT_RE.search(name)
+    return name[:m.start()].rstrip("-_.") if m and m.start() > 0 else name
+
+
+def profile_weights(reg: dict, key: str, profile: str) -> str:
+    """The model the profile runs: its own (or inherited) "weights", else its GGUF file's name, else the base
+    config's model_name (which a Strata engine may need to be a catalog name, not the real model)."""
+    m = reg["models"][key]
+    try:
+        eff = effective_profile(m, profile)
+    except RegistryError:
+        return ""
+    if eff["weights"]:
+        return eff["weights"]
+    args = profile_args(reg, key, profile)
+    for flag in GGUF_FILE_ARGS:
+        v = get_arg(args, flag)
+        if isinstance(v, str) and weights_of(v):
+            return weights_of(v)
+    return str((read_json(resolve(eff["config"]), {}) or {}).get("model_name") or "")
+
+
+def profile_quant(reg: dict, key: str, profile: str) -> str:
+    """The profile's quant: its own (or inherited) "quant", else what its base config's model file is named."""
+    try:
+        q = effective_profile(reg["models"][key], profile)["quant"]
+    except RegistryError:
+        return ""
+    if q:
+        return q
+    args = profile_args(reg, key, profile)
+    for flag in MODEL_FILE_ARGS:
+        v = get_arg(args, flag)
+        if isinstance(v, str) and quant_of(v):
+            return quant_of(v)
+    return ""
 
 
 def host_names(extra=()) -> list[str]:
@@ -544,7 +730,7 @@ def build_run_config(key: str, m: dict, profile: str, extra_hosts=(), api_key: s
     # The frontend answers to the registry's names too: Strata rejects a request naming another Strata catalog
     # model ("qwen3.8-flash-next-128k" against a config named "qwen3.8-flash-next"), and echoes an alias back.
     aliases = list(cfg.get("aliases") or [])
-    for n in model_names(key, m):
+    for n in model_names(key, m) + [n for pn in m.get("profiles") or {} for n in profile_names(m, pn)]:
         if n != cfg.get("model_name") and n not in aliases:
             aliases.append(n)
     cfg["aliases"] = aliases

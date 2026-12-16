@@ -502,7 +502,7 @@ def _versioned_name(rel: str, old_tag: str, new_tag: str) -> str:
 def promote(reg: dict, old: str, new: str, models: list[str] | None = None, force: bool = False,
             log=print) -> list[str]:
     """Move models from engine `old` to the staged engine `new`. Writes the new base configs, saves the registry
-    (with a backup). Returns the models moved."""
+    (its previous version goes to the history). Returns the models moved."""
     ne = reg["engines"].get(new)
     if not ne or not (ne.get("staged") or {}).get("relocate"):
         raise EngineError(f"{new!r} is not a staged engine (`engines stage ENGINE` makes one)")
@@ -543,8 +543,6 @@ def promote(reg: dict, old: str, new: str, models: list[str] | None = None, forc
     if missing and not force:
         raise EngineError("the new version lacks files these configs use (build it, or --force):\n    "
                           + "\n    ".join(sorted(set(missing))))
-    backup = f"{sr.REGISTRY_FILE}.bak-{time.strftime('%Y-%m-%d-%H%M')}-pre-{new}"
-    shutil.copy2(sr.REGISTRY_FILE, backup) if os.path.exists(sr.REGISTRY_FILE) else None
     for m, pn, old_rel, rel, moved in plan:
         if rel != old_rel:
             dst = sr.resolve(rel)
@@ -559,7 +557,7 @@ def promote(reg: dict, old: str, new: str, models: list[str] | None = None, forc
         reg["models"][m]["engine"] = new
         log(f"  {m}: {old} -> {new}")
     sr.save_registry(reg)
-    log(f"  registry saved (backup {backup})")
+    log(f"  registry saved (the previous version is in {os.path.join(sr.MGR_DIR, 'history')})")
     return pick
 
 
@@ -584,3 +582,33 @@ def rollback(reg: dict, models: list[str], log=print) -> list[str]:
         log(f"  {m}: {cur} -> {prev['engine']}")
     sr.save_registry(reg)
     return done
+
+
+# =============================================================================
+# REMOVE
+# =============================================================================
+def unused(reg: dict) -> list[str]:
+    """Engines no model runs on and no promoted model would roll back to."""
+    keep = {m.get("engine") for m in reg["models"].values()}
+    keep |= {(m.get(PREV_KEY) or {}).get("engine") for m in reg["models"].values()}
+    return [k for k in reg["engines"] if k not in keep]
+
+
+def remove(reg: dict, names: list[str], log=print) -> list[str]:
+    """Take engines out of the registry (their folders stay on disk: the log says which). Refuses one a model runs
+    on or would roll back to. Saves the registry; returns what it removed."""
+    free = set(unused(reg))
+    for k in names:
+        if k not in reg["engines"]:
+            raise EngineError(f"no engine {k!r}")
+        if k not in free:
+            users = [m for m, md in reg["models"].items()
+                     if k in (md.get("engine"), (md.get(PREV_KEY) or {}).get("engine"))]
+            raise EngineError(f"{k} is still used by {', '.join(users)} (running, or the rollback target)")
+    for k in names:
+        e = reg["engines"].pop(k)
+        dirs = sorted({d for d in (e.get("cwd"), (e.get("source") or {}).get("checkout")) if d})
+        log(f"  removed engine {k}" + (f"; left on disk: {', '.join(dirs)}" if dirs else ""))
+    if names:
+        sr.save_registry(reg)
+    return list(names)
