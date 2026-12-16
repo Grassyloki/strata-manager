@@ -79,7 +79,7 @@ On the box (from the checkout):
 python strata_manager.py update --check          # what is new upstream, nothing changes
 python strata_manager.py update                  # fast-forward, run the tests, check the registry
 python strata_manager.py update --install        # ... and restart the router on the new code
-python strata_manager.py update --ref v1.2.0     # go to a tagged release (newer or older) instead of the branch tip
+python strata_manager.py update --ref v1.3.0     # go to a tagged release (newer or older) instead of the branch tip
 python strata_manager.py update --verify         # require a good GPG/SSH signature (or STRATA_MGR_UPDATE_VERIFY=1)
 ```
 
@@ -99,7 +99,7 @@ touches them.
 
 1. Change the code; `python -m unittest discover -s tests` (CI runs it on every push).
 2. Bump `VERSION` in `strata_registry.py`, add a `CHANGELOG.md` entry.
-3. Commit, tag and push: `git tag -s v1.2.0 -m v1.2.0 && git push --follow-tags`.
+3. Commit, tag and push: `git tag -s v1.3.0 -m v1.3.0 && git push --follow-tags`.
    Signed tags let boxes run `update --verify`.
 
 ## Engine versions and updates

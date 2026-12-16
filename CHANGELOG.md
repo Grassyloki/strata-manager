@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (2026-12-15)
+
+New features and a slight overhaul. Registries from 1.2 load unchanged; to
+fold a variant model into its base model, move its settings into a profile
+with the variant's `names` and `port` (and `backend_port` goes away with
+it). Benchmark results saved by 1.3 drop `classes`, `aggregate_tps`,
+`per_stream_tps` and `ttft_median` (see below). Re-run `router install`.
 
 - **Variants as profiles.** A profile can have `names` and a `port` of its
   own: a request naming one (on the router port or the model's port), or sent
