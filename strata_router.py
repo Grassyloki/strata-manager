@@ -29,6 +29,7 @@ strata_manager.py is its client. Standard library only.
 from __future__ import annotations
 
 import argparse
+import collections
 import html
 import http.client
 import http.server
@@ -66,6 +67,13 @@ PUBLIC_PATHS = {"/health", "/v1/health"}
 # The router's own calls to the frontends carry the backend key once the frontends have one.
 BACKEND_HEADERS: dict[str, str] = {}
 CLIENT_AUTH_HEADERS = ("authorization", "x-api-key")
+# Read-only router endpoints: open to loopback, a client key from elsewhere (the rest of /router/ is control).
+ROUTER_READ = {"/router/status", "/router/metrics"}
+# The model requests counted per client and in /router/metrics (path suffix -> endpoint tag).
+GEN_ENDPOINTS = (("/chat/completions", "chat"), ("/completions", "completions"), ("/messages", "messages"),
+                 ("/responses", "responses"), ("/embeddings", "embeddings"), ("/api/chat", "ollama_chat"),
+                 ("/api/generate", "ollama_generate"), ("/completion", "completion"))
+ANON_ID, ANON_NAME = "-", "anonymous"   # the one client when the router runs without keys
 
 _log_lock = threading.Lock()
 
@@ -261,6 +269,7 @@ class ClientKeys:
         self.keys: list[tuple[bytes, str, dict]] = []     # (key, id, entry)
         usage = sr.read_json(sr.KEY_USAGE_FILE, {}) or {}
         self.usage: dict[str, dict] = usage if isinstance(usage, dict) else {}
+        self.inflight: dict[str, int] = {}
         self.dirty = False
         if enabled:
             sr.ensure_api_keys()
@@ -289,7 +298,8 @@ class ClientKeys:
             self.sig = sig
         log(f"api keys: {len(entries)} ({', '.join(e['name'] for e in entries) or 'none: every request is refused'})")
 
-    def match(self, given: str, ip: str) -> dict | None:
+    def match(self, given: str, ip: str) -> tuple[str, dict] | None:
+        """(key id, entry) of the client's key, counting the request against it; None when it is no key."""
         if not given:
             return None
         self.refresh()
@@ -301,9 +311,58 @@ class ClientKeys:
                     u["requests"] = int(u.get("requests", 0)) + 1
                     u["last_used"] = int(time.time())
                     u["last_ip"] = ip
+                    u["name"] = e["name"]
                     self.dirty = True
-                    return e
+                    return kid, e
         return None
+
+    # A model request's life, per client: in flight now, then its answer's tokens. Without keys every request
+    # is the one client ANON (its requests are counted here, as match() never sees them).
+    def begin(self, kid: str) -> None:
+        with self.lock:
+            self.inflight[kid] = self.inflight.get(kid, 0) + 1
+
+    def end(self, kid: str, name: str, model: str, ip: str, status: int, usage: dict) -> None:
+        tin, tout, cached = (int(usage.get(f) or 0) for f in ("in", "out", "cached"))
+        with self.lock:
+            n = self.inflight.get(kid, 0) - 1
+            if n > 0:
+                self.inflight[kid] = n
+            else:
+                self.inflight.pop(kid, None)
+            u = self.usage.setdefault(kid, {"requests": 0})
+            u["name"] = name
+            if kid == ANON_ID:
+                u["requests"] = int(u.get("requests", 0)) + 1
+                u["last_used"], u["last_ip"] = int(time.time()), ip
+            per_model = u.get("models")
+            if not isinstance(per_model, dict):
+                per_model = u["models"] = {}
+            for d in (u, per_model.setdefault(model, {})):
+                d["answers"] = int(d.get("answers", 0)) + 1
+                if status >= 400:
+                    d["errors"] = int(d.get("errors", 0)) + 1
+                d["in"] = int(d.get("in", 0)) + tin
+                d["out"] = int(d.get("out", 0)) + tout
+                d["cached"] = int(d.get("cached", 0)) + cached
+            self.dirty = True
+
+    def clients(self) -> list[dict]:
+        """Every client ever seen (revoked keys too: their counters stay), with what it has in flight now."""
+        self.refresh()
+        with self.lock:
+            names = {kid: e["name"] for _, kid, e in self.keys}
+            out = []
+            for kid, u in self.usage.items():
+                if not isinstance(u, dict):
+                    continue
+                out.append({"id": kid, "name": names.get(kid) or u.get("name") or kid,
+                            "active": kid in names or kid == ANON_ID, "inflight": self.inflight.get(kid, 0),
+                            **{f: u.get(f) for f in ("requests", "answers", "errors", "in", "out", "cached",
+                                                     "last_used")},
+                            "models": {m: dict(v) for m, v in (u.get("models") or {}).items()
+                                       if isinstance(v, dict)}})
+            return out
 
     def save(self) -> None:
         with self.lock:
@@ -319,7 +378,9 @@ class ClientKeys:
         self.refresh()
         with self.lock:
             return [{"id": kid, "name": e["name"], "created": e.get("created", ""),
-                     **{f: self.usage.get(kid, {}).get(f) for f in ("requests", "last_used", "last_ip")}}
+                     "inflight": self.inflight.get(kid, 0),
+                     **{f: self.usage.get(kid, {}).get(f) for f in ("requests", "last_used", "last_ip",
+                                                                    "in", "out", "cached")}}
                     for _, kid, e in self.keys]
 
 
@@ -426,6 +487,176 @@ class TokenBook:
 
 
 # =============================================================================
+# METRICS (/router/metrics: InfluxDB line protocol, for Telegraf's inputs.http)
+# =============================================================================
+def gen_endpoint(path: str) -> str | None:
+    """The endpoint tag of a model request's path, or None for anything else."""
+    for suffix, name in GEN_ENDPOINTS:
+        if path.endswith(suffix) and not path.endswith("/count_tokens"):
+            return name
+    return None
+
+
+class UsageSniffer:
+    """The token usage of an answer, read as it passes through the proxy: one JSON body, or the lines of an
+    SSE / NDJSON stream that mention usage or timings (the rest are not parsed).
+
+    Gives {"in", "out", "cached"} (in: the whole prompt, cached part included) plus, when the frontend sends
+    llama.cpp `timings`, decode_tok_s / prefill_tok_s / prompt_ms / decode_ms. Reads OpenAI chat and
+    completions, Anthropic messages, OpenAI responses and Ollama shapes; counts only grow (the largest seen)."""
+    MAX = 8 << 20                   # a JSON body or one stream line past this is not read
+    _MARKS = (b'"usage"', b'"timings"', b'"eval_count"')
+
+    def __init__(self, content_type: str | None, encoding: str | None = None):
+        ct = (content_type or "").split(";")[0].strip().lower()
+        self.mode = None
+        if not encoding or encoding.lower() == "identity":
+            if ct in ("text/event-stream", "application/x-ndjson", "application/jsonl", "application/ndjson"):
+                self.mode = "lines"
+            elif ct.endswith("json"):
+                self.mode = "json"
+        self.buf = bytearray()
+        self.skip = False           # inside an over-long line: drop until its end
+        self.u: dict = {}
+
+    def feed(self, data: bytes) -> None:
+        if self.mode is None or not data:
+            return
+        if self.mode == "json":
+            if len(self.buf) + len(data) > self.MAX:
+                self.mode, self.buf = None, bytearray()
+            else:
+                self.buf += data
+            return
+        start = 0
+        while True:
+            i = data.find(b"\n", start)
+            if i < 0:
+                break
+            if not self.skip and len(self.buf) + (i - start) <= self.MAX:
+                self.buf += data[start:i]
+                self._line(bytes(self.buf))
+            self.buf.clear()
+            self.skip = False
+            start = i + 1
+        if not self.skip:
+            self.buf += data[start:]
+            if len(self.buf) > self.MAX:
+                self.buf.clear()
+                self.skip = True
+
+    def finish(self) -> dict:
+        if self.mode == "json":
+            try:
+                self._doc(json.loads(bytes(self.buf)))
+            except ValueError:
+                pass
+        elif self.mode == "lines" and not self.skip:
+            self._line(bytes(self.buf))
+        self.buf = bytearray()
+        return self.u
+
+    def _line(self, line: bytes) -> None:
+        if not any(m in line for m in self._MARKS):
+            return
+        line = line.strip()
+        if line.startswith(b"data:"):
+            line = line[5:].strip()
+        try:
+            self._doc(json.loads(line))
+        except ValueError:
+            pass
+
+    def _max(self, field: str, v) -> None:
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+            self.u[field] = max(int(v), self.u.get(field, 0))
+
+    def _rate(self, field: str, v) -> None:
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 and v == v and v != float("inf"):
+            self.u[field] = float(v)
+
+    def _doc(self, doc) -> None:
+        if not isinstance(doc, dict):
+            return
+        for holder in (doc, doc.get("message"), doc.get("response")):     # Anthropic message_start, responses
+            if isinstance(holder, dict) and isinstance(holder.get("usage"), dict):
+                self._usage(holder["usage"])
+        t = doc.get("timings")
+        if isinstance(t, dict):
+            self._rate("decode_tok_s", t.get("predicted_per_second"))
+            self._rate("prefill_tok_s", t.get("prompt_per_second"))
+            self._rate("prompt_ms", t.get("prompt_ms"))
+            self._rate("decode_ms", t.get("predicted_ms"))
+        if "eval_count" in doc or "prompt_eval_count" in doc:               # Ollama's final line
+            self._max("in", doc.get("prompt_eval_count"))
+            self._max("out", doc.get("eval_count"))
+            ns = doc.get("eval_duration")
+            if isinstance(ns, (int, float)) and ns > 0 and isinstance(doc.get("eval_count"), int):
+                self._rate("decode_tok_s", doc["eval_count"] * 1e9 / ns)
+
+    def _usage(self, u: dict) -> None:
+        def num(v):
+            return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+        if "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u:
+            # Anthropic: input_tokens is only the uncached part
+            read = num(u.get("cache_read_input_tokens"))
+            self._max("in", num(u.get("input_tokens")) + read + num(u.get("cache_creation_input_tokens")))
+            self._max("cached", read)
+        else:
+            self._max("in", u.get("prompt_tokens", u.get("input_tokens")))
+            det = u.get("prompt_tokens_details") or u.get("input_tokens_details")
+            if isinstance(det, dict):
+                self._max("cached", det.get("cached_tokens"))
+        self._max("out", u.get("completion_tokens", u.get("output_tokens")))
+
+
+def _lp_esc(s: str, chars: str) -> str:
+    s = s.replace("\\", "\\\\").replace("\n", " ")
+    for c in chars:
+        s = s.replace(c, "\\" + c)
+    return s
+
+
+def lp_line(measurement: str, tags: dict, fields: dict, ts_ns: int | None = None) -> str | None:
+    """One InfluxDB line-protocol line. Field types are fixed by the Python value (int -> integer, float ->
+    float, bool -> boolean, str -> string), so a field must always be given the same type. None values and
+    empty tags are left out; a line without fields is None."""
+    fs = []
+    for k, v in fields.items():
+        if v is None:
+            continue
+        key = _lp_esc(k, ", =")
+        if isinstance(v, bool):
+            fs.append(f"{key}={'true' if v else 'false'}")
+        elif isinstance(v, int):
+            fs.append(f"{key}={v}i")
+        elif isinstance(v, float):
+            if v != v or v in (float("inf"), float("-inf")):
+                continue
+            fs.append(f"{key}={v!r}")
+        else:
+            fs.append(f'{key}="' + str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"')
+    if not fs:
+        return None
+    head = _lp_esc(measurement, ", ")
+    for k in sorted(tags):
+        v = tags[k]
+        if v is None or v == "":
+            continue
+        head += f",{_lp_esc(str(k), ', =')}={_lp_esc(str(v), ', =')}"
+    return f"{head} {','.join(fs)}" + (f" {ts_ns}" if ts_ns is not None else "")
+
+
+def _f(v) -> float | None:
+    """A number as a float (Influx keeps one type per field; the frontends send 0 and 12.5 alike)."""
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _i(v) -> int | None:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+# =============================================================================
 # BACKENDS
 # =============================================================================
 class _Waiter:
@@ -462,6 +693,8 @@ class Backend:
         self.live: dict = {}
         self.spawned_parallel: int | None = None
         self.last_metrics = 0.0
+        self.engine_totals: dict = {}    # the frontend's own /metrics totals (since its start)
+        self.gpus_hw: list[dict] = []    # its hardware snapshot: per-GPU PCIe traffic (nvidia-smi has none)
         self.requests = 0
         self.plock = threading.RLock()   # one start/stop of this frontend at a time
 
@@ -485,6 +718,8 @@ class Router:
         self.label_cache: dict[tuple[str, str], tuple[str, str]] = {}
         need_key = bool(self.rs.get("require_api_key", True))
         self.keys = ClientKeys(need_key)
+        # Finished model requests (one dict each), newest last: /router/metrics sends those of its window.
+        self.events: collections.deque[dict] = collections.deque(maxlen=5000)
         self.backend_key = sr.backend_key() if need_key else ""
         BACKEND_HEADERS.clear()
         if self.backend_key:
@@ -727,6 +962,9 @@ class Router:
                                                                "decode_tok_s", "prompt_ms", "duration_s")}
         if isinstance(doc.get("totals"), dict) and b.proc:
             self.tokens.sample(b.key, b.proc.pid, doc["totals"])
+            b.engine_totals = dict(doc["totals"])
+        hw = doc.get("hardware")
+        b.gpus_hw = [g for g in (hw.get("gpus") or []) if isinstance(g, dict)] if isinstance(hw, dict) else []
 
     # ---------------------------------------------------------------- GPU arbitration
     def held(self) -> bool:
@@ -1251,6 +1489,98 @@ class Router:
             "api_keys": self.keys.summary() if self.keys.enabled else [],
         }
 
+    # ---------------------------------------------------------------- metrics
+    def end_request(self, rec: dict) -> None:
+        """A model request is over: count its tokens against its client and keep it for /router/metrics."""
+        sniff = rec.pop("_sniff", None)
+        usage = sniff.finish() if sniff else {}
+        rec.update(usage)
+        rec["duration_s"] = round(time.monotonic() - rec.pop("_t0"), 3)
+        rec["status"] = rec.get("status") or 500          # no answer at all: it failed in the router
+        rec["t_ns"] = time.time_ns()
+        self.keys.end(rec["client_id"], rec["client"], rec["model"], rec.pop("ip", ""), rec["status"], usage)
+        self.events.append(rec)
+
+    def metrics_lines(self, window_s: float = 60.0) -> str:
+        """Everything worth graphing, as InfluxDB line protocol: gauges without a timestamp (the scraper's
+        time), and each model request finished in the last `window_s` seconds stamped with its end. A
+        request is sent again on every scrape inside the window; Influx keeps one point per series and
+        timestamp, so the window only has to cover the scrape interval (plus a missed scrape or two)."""
+        now = time.time()
+        st = self.status()
+        r = st["router"]
+        lines: list[str] = []
+
+        def add(measurement: str, tags: dict, fields: dict, ts: int | None = None) -> None:
+            line = lp_line(measurement, tags, fields, ts)
+            if line:
+                lines.append(line)
+
+        ms = st["models"]
+        add("strata_router", {}, {
+            "version": r["version"], "owner": r["owner"] or "", "loaded": int(r["owner"] is not None),
+            "swapping": r["swapping"] or "", "held": int(r["hold"] is not None),
+            "uptime_s": int(now - r["started"]), "models_enabled": sum(1 for m in ms.values() if m["enabled"]),
+            "inflight": sum(m["inflight"] for m in ms.values()), "waiting": sum(m["waiting"] for m in ms.values())})
+        toks = st["tokens"]["models"]
+        for k, m in ms.items():
+            b = self.backends.get(k)
+            if b is None:
+                continue
+            prof = m["running_profile"] or m["profile"] or m["default_profile"]
+            weights, quant = self.label_of(b, prof)
+            live = m["live"] if self.proc_alive(b) and now - b.last_metrics < 30 else {}
+            busy = bool(_i(live.get("running")) or live.get("state") in ("generating", "prefill", "reading"))
+            t = toks.get(k) or {}
+            add("strata_model", {"model": k, "engine": m["engine"], "profile": prof}, {
+                "state": m["state"], "loaded": int(m["state"] == "loaded"), "enabled": int(m["enabled"]),
+                "pinned": int(m["pinned"]), "weights": weights or "", "quant": quant or "",
+                "inflight": m["inflight"], "waiting": m["waiting"], "requests": m["requests"],
+                "parallel": _i(m["parallel_running"] or m["parallel"]), "idle_left_s": _i(m["idle_left_s"]),
+                "loaded_for_s": int(now - m["loaded_since"]) if m["loaded_since"] else None,
+                "tokens_in": _i(t.get("in")), "tokens_out": _i(t.get("out")),
+                **({"phase": str(live.get("phase") or live.get("state") or ""),
+                    "engine_running": _i(live.get("running")), "engine_waiting": _i(live.get("waiting")),
+                    "engine_queued": _i(live.get("queued")), "slots_busy": _i(live.get("slots_busy")),
+                    "tok_s": _f(live.get("tok_s")) if busy else 0.0,
+                    "tok_s_mean": _f(live.get("tok_s_mean")), "prefill_tok_s_mean": _f(live.get("prefill_tok_s_mean")),
+                    "generated": _i(live.get("generated")) if busy else 0,
+                    "prompt_tokens": _i(live.get("prompt_tokens")) if busy else 0} if live else {})})
+            et = b.engine_totals if self.proc_alive(b) else {}
+            if et:      # counters since the frontend started (they restart at 0 with it)
+                add("strata_engine", {"model": k, "engine": m["engine"]}, {
+                    **{f: _i(et.get(f)) for f in ("requests", "prompt_tokens", "reused", "output_tokens",
+                                                  "drafts_offered", "drafts_accepted")},
+                    "prompt_ms": _f(et.get("prompt_ms")), "decode_ms": _f(et.get("decode_ms"))})
+            if b is self.owner and live:
+                for g in b.gpus_hw:
+                    add("strata_gpu", {"gpu": _i(g.get("index")), "model": k}, {
+                        "pcie_rx_mb_s": _f(g.get("pcie_rx_mb")), "pcie_tx_mb_s": _f(g.get("pcie_tx_mb"))})
+        for c in self.keys.clients():
+            add("strata_client", {"client": c["name"]}, {
+                "active": int(c["active"]), "inflight": c["inflight"], "requests": _i(c["requests"]) or 0,
+                "answers": _i(c["answers"]) or 0, "errors": _i(c["errors"]) or 0,
+                "tokens_in": _i(c["in"]) or 0, "tokens_out": _i(c["out"]) or 0,
+                "tokens_cached": _i(c["cached"]) or 0, "last_used": _i(c["last_used"])})
+            for model, v in c["models"].items():
+                add("strata_client_model", {"client": c["name"], "model": model}, {
+                    "answers": _i(v.get("answers")) or 0, "errors": _i(v.get("errors")) or 0,
+                    "tokens_in": _i(v.get("in")) or 0, "tokens_out": _i(v.get("out")) or 0,
+                    "tokens_cached": _i(v.get("cached")) or 0})
+        since = time.time_ns() - int(window_s * 1e9)
+        for e in self.events.copy():
+            if e["t_ns"] < since:
+                continue
+            add("strata_request", {"model": e["model"], "profile": e.get("profile"), "client": e["client"],
+                                   "endpoint": e["endpoint"], "status": e["status"],
+                                   "stream": {True: "stream", False: "json"}.get(e.get("stream"))}, {
+                "status_code": e["status"], "tokens_in": e.get("in", 0), "tokens_out": e.get("out", 0),
+                "tokens_cached": e.get("cached", 0), "duration_s": float(e["duration_s"]),
+                "wait_s": _f(e.get("wait_s")), "decode_tok_s": _f(e.get("decode_tok_s")),
+                "prefill_tok_s": _f(e.get("prefill_tok_s")), "prompt_ms": _f(e.get("prompt_ms")),
+                "decode_ms": _f(e.get("decode_ms"))}, e["t_ns"])
+        return "\n".join(lines) + "\n"
+
     # ---------------------------------------------------------------- shutdown
     def shutdown(self) -> None:
         """Stop every frontend (and so its engine); called once, from the main thread."""
@@ -1329,6 +1659,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     server: ProxyServer
     server_version = "strata-router/" + VERSION
     authed = False                       # this request carried a valid client key
+    client_id, client_name = ANON_ID, ANON_NAME     # whose it is (the key's id and name)
 
     def log_message(self, fmt, *args):   # the frontends log requests; the router logs decisions
         pass
@@ -1376,8 +1707,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _client_key(self) -> dict | None:
-        """The client's key entry when it sent a valid one (Bearer or x-api-key)."""
+    def _client_key(self) -> tuple[str, dict] | None:
+        """(key id, entry) of the client's key when it sent a valid one (Bearer or x-api-key)."""
         auth = self.headers.get("Authorization") or ""
         given = auth[7:].strip() if auth.lower().startswith("bearer ") else (self.headers.get("x-api-key") or "").strip()
         return self.server.router.keys.match(given, self._client_ip())
@@ -1385,7 +1716,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _needs_key(self, path: str) -> bool:
         if self.command == "OPTIONS" or path in PUBLIC_PATHS and self.command in ("GET", "HEAD"):
             return False
-        if path.startswith("/router/") and (path != "/router/status" or self._loopback()):
+        if path.startswith("/router/") and (path not in ROUTER_READ or self._loopback()):
             return False                  # the control API checks its own token; status for the manager
         if self.command in ("GET", "HEAD") and not path.startswith(API_PREFIXES):
             return False                  # web chat pages and files
@@ -1434,7 +1765,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urlsplit(self.path).path.rstrip("/") or "/"
         b, prof = self.server.backend, self.server.profile
         # The key is checked on the headers alone: a client without one never gets its body read.
-        self.authed = router.keys.enabled and self._client_key() is not None
+        hit = self._client_key() if router.keys.enabled else None
+        self.authed = hit is not None
+        self.client_id, self.client_name = (hit[0], hit[1]["name"]) if hit else (ANON_ID, ANON_NAME)
         if router.keys.enabled and not self.authed and self._needs_key(path):
             pending = self._has_body()
             self.close_connection = self.close_connection or pending
@@ -1589,6 +1922,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         router = self.server.router
         if path == "/router/status" and self.command in ("GET", "HEAD"):
             return self._send_json(200, router.status())
+        if path == "/router/metrics" and self.command in ("GET", "HEAD"):
+            q = parse_qs(urlsplit(self.path).query)
+            try:
+                window = min(3600.0, max(0.0, float((q.get("window") or ["60"])[0])))
+            except ValueError:
+                return self._send_json(400, {"error": {"message": "window: seconds, e.g. ?window=60"}})
+            data = router.metrics_lines(window).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(data)
+            return
         if not self._loopback() or not secrets.compare_digest(self.headers.get("X-Strata-Control", ""),
                                                               router.token):
             return self._send_json(403, {"error": {"message": "control requests: loopback + control token only"}})
@@ -1701,15 +2049,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 f"<p><b>{router.model(b).get('name', b.key)}</b> is not loaded (the GPUs: {owner}). "
                 f"Any chat request loads it, or <code>strata_manager.py load {b.key}</code>. "
                 "This page reloads every 5 s.</p>"))
-        if loads:
-            router.acquire(b, profile=prof)
+        rec = None
+        ep = gen_endpoint(path) if loads and self.command == "POST" else None
+        if ep:
+            rec = {"_t0": time.monotonic(), "model": b.key, "endpoint": ep, "client_id": self.client_id,
+                   "client": self.client_name, "ip": self._client_ip(), "status": 0, "stream": None}
+            router.keys.begin(self.client_id)
         try:
-            self._forward(b, body)
-        finally:
             if loads:
-                router.release(b)
+                router.acquire(b, profile=prof)
+            if rec is not None:
+                rec["wait_s"] = round(time.monotonic() - rec["_t0"], 3)    # its turn on the GPUs (a swap)
+                rec["profile"] = router.run_profile(b)
+            try:
+                self._forward(b, body, rec)
+            finally:
+                if loads:
+                    router.release(b)
+        except Busy as e:
+            if rec is not None:
+                rec["status"] = e.status
+            raise
+        finally:
+            if rec is not None:
+                try:
+                    router.end_request(rec)
+                except Exception:  # noqa: BLE001 -- accounting must never fail an answered request
+                    log("metrics: " + traceback.format_exc())
 
-    def _forward(self, b: Backend, body: bytes | None) -> None:
+    def _forward(self, b: Backend, body: bytes | None, rec: dict | None = None) -> None:
         router = self.server.router
         port = int(router.model(b)["backend_port"])
         conn = http.client.HTTPConnection(router.rs["backend_host"], port, timeout=3600)
@@ -1740,9 +2108,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         time.sleep(0.25)
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException) as e:
+                if rec is not None:
+                    rec["status"] = 502
                 return self._send_json(502, {"type": "error", "error": {
                     "type": "api_error", "message": f"{b.key}: the model server did not answer: {e}"}})
             self.send_response_only(resp.status, resp.reason)
+            sniff = None
+            if rec is not None:
+                ctype = resp.getheader("Content-Type") or ""
+                rec["status"], rec["stream"] = resp.status, ctype.lower().startswith("text/event-stream")
+                sniff = rec["_sniff"] = UsageSniffer(ctype, resp.getheader("Content-Encoding"))
             length = resp.getheader("Content-Length")
             for k, v in resp.getheaders():
                 if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
@@ -1768,6 +2143,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 data = resp.read1(65536) if length is None else resp.read(65536)
                 if not data:
                     break
+                if sniff is not None:
+                    sniff.feed(data)
                 if chunked:
                     self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
                 else:

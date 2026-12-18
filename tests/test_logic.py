@@ -300,6 +300,115 @@ class CliTests(unittest.TestCase):
         self.assertEqual(p.parse_args(["apikey", "new", "--", "-odd name"]).name, "-odd name")
 
 
+def parse_lp(text: str) -> list[tuple[str, dict, dict, int | None]]:
+    """InfluxDB line protocol back into (measurement, tags, fields, timestamp), for the tests."""
+    out = []
+    for line in text.splitlines():
+        parts, cur, quoted, i = [], "", False, 0
+        while i < len(line):
+            c = line[i]
+            if c == "\\" and i + 1 < len(line):
+                cur += line[i:i + 2]
+                i += 2
+                continue
+            if c == '"':
+                quoted = not quoted
+            if c == " " and not quoted:
+                parts.append(cur)
+                cur = ""
+            else:
+                cur += c
+            i += 1
+        parts.append(cur)
+
+        def split(s, sep):
+            res, cur, quoted, i = [], "", False, 0
+            while i < len(s):
+                if s[i] == "\\" and i + 1 < len(s):
+                    cur += s[i + 1]
+                    i += 2
+                    continue
+                if s[i] == '"':
+                    quoted = not quoted
+                if s[i] == sep and not quoted:
+                    res.append(cur)
+                    cur = ""
+                else:
+                    cur += s[i]
+                i += 1
+            return res + [cur]
+        head = split(parts[0], ",")
+        tags = dict(t.split("=", 1) for t in head[1:])
+        fields = {}
+        for f in split(parts[1], ","):
+            k, v = f.split("=", 1)
+            if v.startswith('"'):
+                fields[k] = v[1:-1]
+            elif v.endswith("i"):
+                fields[k] = int(v[:-1])
+            elif v in ("true", "false"):
+                fields[k] = v == "true"
+            else:
+                fields[k] = float(v)
+        out.append((head[0], tags, fields, int(parts[2]) if len(parts) > 2 else None))
+    return out
+
+
+class MetricsTests(unittest.TestCase):
+    def sniff(self, ctype, data: bytes, step: int = 5, encoding=None):
+        import strata_router as rt
+        s = rt.UsageSniffer(ctype, encoding)
+        for i in range(0, len(data), step):
+            s.feed(data[i:i + step])
+        return s.finish()
+
+    def test_openai_json_and_stream(self):
+        body = json.dumps({"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 8,
+                                                    "prompt_tokens_details": {"cached_tokens": 100}}},
+                          indent=2).encode()                       # pretty-printed: not line by line
+        self.assertEqual(self.sniff("application/json", body), {"in": 120, "out": 8, "cached": 100})
+        sse = (b'data: {"choices":[{"delta":{"content":"the \\"usage\\" word"}}]}\n\n'
+               b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3},'
+               b'"timings":{"predicted_per_second":41.5,"prompt_per_second":0,"prompt_ms":12.5}}\n\n'
+               b"data: [DONE]\n\n")
+        self.assertEqual(self.sniff("text/event-stream; charset=utf-8", sse, 3),
+                         {"in": 10, "out": 3, "decode_tok_s": 41.5, "prompt_ms": 12.5})
+
+    def test_anthropic_responses_ollama(self):
+        sse = (b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":500,'
+               b'"output_tokens":0}}}\n\nevent: message_delta\ndata: {"type":"message_delta","usage":'
+               b'{"input_tokens":1,"cache_creation_input_tokens":99,"cache_read_input_tokens":400,'
+               b'"output_tokens":12}}\n\n')
+        self.assertEqual(self.sniff("text/event-stream", sse), {"in": 500, "out": 12, "cached": 400})
+        resp = (b'event: response.completed\ndata: {"type":"response.completed","response":{"usage":'
+                b'{"input_tokens":30,"input_tokens_details":{"cached_tokens":20},"output_tokens":4}}}\n\n')
+        self.assertEqual(self.sniff("text/event-stream", resp), {"in": 30, "out": 4, "cached": 20})
+        nd = b'{"done":false}\n{"done":true,"prompt_eval_count":9,"eval_count":20,"eval_duration":500000000}'
+        self.assertEqual(self.sniff("application/x-ndjson", nd), {"in": 9, "out": 20, "decode_tok_s": 40.0})
+
+    def test_unreadable_answers_count_nothing(self):
+        import strata_router as rt
+        self.assertEqual(self.sniff("application/json", b'{"usage":{"prompt_tokens":1}}', encoding="gzip"), {})
+        self.assertEqual(self.sniff("text/html", b'{"usage":{"prompt_tokens":1}}'), {})
+        big = b'data: {"usage":{"prompt_tokens":7},"pad":"' + b"x" * (rt.UsageSniffer.MAX + 10) + b'"}\n'
+        ok = b'data: {"usage":{"prompt_tokens":3,"completion_tokens":1}}\n'
+        self.assertEqual(self.sniff("text/event-stream", big + ok, 1 << 20), {"in": 3, "out": 1},
+                         "an over-long line is skipped, the next one read")
+
+    def test_line_protocol(self):
+        import strata_router as rt
+        line = rt.lp_line("m x", {"client": "bob smith", "empty": "", "model": "a=b,c", "none": None},
+                          {"s": 'say "hi"\\', "i": 3, "f": 1.0, "b": True, "n": None, "nan": float("nan")}, 7)
+        self.assertEqual(line, 'm\\ x,client=bob\\ smith,model=a\\=b\\,c s="say \\"hi\\"\\\\",i=3i,f=1.0,b=true 7')
+        self.assertEqual(parse_lp(line), [("m x", {"client": "bob smith", "model": "a=b,c"},
+                                           {"s": 'say "hi"\\', "i": 3, "f": 1.0, "b": True}, 7)])
+        self.assertIsNone(rt.lp_line("m", {"t": "x"}, {"n": None}))
+        self.assertEqual([rt.gen_endpoint(p) for p in ("/v1/chat/completions", "/v1/completions", "/v1/messages",
+                                                       "/v1/messages/count_tokens", "/v1/responses", "/api/chat",
+                                                       "/load")],
+                         ["chat", "completions", "messages", None, "responses", "ollama_chat", None])
+
+
 class TokenBookTests(unittest.TestCase):
     def test_identity(self):
         import strata_router as rt
@@ -461,7 +570,7 @@ class RouterTests(unittest.TestCase):
                                               "Authorization": f"Bearer {self.key}"})
         with urllib.request.urlopen(req, timeout=20) as r:
             lines = [ln for ln in r if ln.startswith(b"data:")]
-        self.assertEqual(len(lines), 6)
+        self.assertEqual(len(lines), 7, "5 chunks, the usage chunk, [DONE]")
         self.ctl("poll")
         self.assertGreater(self.status()["tokens"]["all"][1], 0)
 
@@ -649,6 +758,55 @@ class RouterTests(unittest.TestCase):
                          (8192, "Q8_0", "model-a-big", self.ports["a_big"], "big"))
         self.assertEqual(by["model-a"]["context_length"], 4096)
 
+
+    def test_18_metrics_per_client(self):
+        keys = sr.load_api_keys()
+        other = {"name": "metrics bot", "key": sr.new_api_key(), "created": "now"}
+        sr.save_api_keys(keys + [other])
+        try:
+            self.assertEqual(self.chat(self.ports["a"])[0], 200)
+            s, _ = self.post(self.ports["router"], "/v1/chat/completions",
+                             {"model": "model-a", "messages": []}, {"Authorization": f"Bearer {other['key']}"},
+                             key=False)
+            self.assertEqual(s, 200)
+            req = urllib.request.Request(f"http://127.0.0.1:{self.ports['a']}/v1/chat/completions",
+                                         data=json.dumps({"model": "x", "stream": True, "messages": []}).encode(),
+                                         headers={"Content-Type": "application/json",
+                                                  "Authorization": f"Bearer {other['key']}"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                r.read()
+            time.sleep(0.2)     # the router closes the request after the client has its last byte
+            self.ctl("poll")
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.ports['router']}/router/metrics", timeout=5) as r:
+                self.assertTrue(r.headers["Content-Type"].startswith("text/plain"))
+                pts = parse_lp(r.read().decode())
+        finally:
+            sr.save_api_keys(keys)
+        by = {}
+        for m, tags, fields, ts in pts:
+            by.setdefault(m, []).append((tags, fields, ts))
+        self.assertEqual(len(by["strata_router"]), 1)
+        self.assertEqual(by["strata_router"][0][0], {})
+        self.assertEqual(by["strata_router"][0][1]["owner"], "a")
+        models = {t["model"]: f for t, f, _ in by["strata_model"]}
+        self.assertEqual((models["a"]["state"], models["a"]["loaded"]), ("loaded", 1))
+        self.assertIsInstance(models["a"]["tok_s"], float, "a float always, or Influx rejects the field")
+        bot = [f for t, f, _ in by["strata_client"] if t["client"] == "metrics bot"][0]
+        self.assertEqual((bot["answers"], bot["tokens_in"], bot["tokens_out"], bot["tokens_cached"], bot["inflight"]),
+                         (2, 20, 8, 4, 0))
+        self.assertIn(("metrics bot", "a"), {(t["client"], t["model"]) for t, _, _ in by["strata_client_model"]})
+        reqs = [(t, f) for t, f, ts in by["strata_request"] if t["client"] == "metrics bot"]
+        self.assertEqual(sorted(t["stream"] for t, _ in reqs), ["json", "stream"])
+        st = [f for t, f in reqs if t["stream"] == "stream"][0]
+        self.assertEqual((st["tokens_in"], st["tokens_out"], st["tokens_cached"], st["decode_tok_s"]),
+                         (10, 5, 4, 50.0))
+        self.assertTrue(all(ts for _, _, ts in by["strata_request"]), "requests carry their own time")
+        self.assertTrue(all(t["endpoint"] == "chat" and t["status"] == "200" for t, _ in reqs))
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.ports['router']}/router/metrics?window=0",
+                                    timeout=5) as r:
+            self.assertNotIn("strata_request", r.read().decode(), "nothing finished in a zero window")
+        mine = [k for k in self.status()["api_keys"] if k["id"] == sr.key_id(self.key)][0]
+        self.assertGreater(mine["in"], 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

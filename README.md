@@ -318,7 +318,7 @@ Send the key as `Authorization: Bearer <key>` (OpenAI SDKs) or
 a key any host name works (name, IP, tunnel).
 
 ```
-python strata_manager.py apikey                      # list: name, masked key, last used, requests, from where
+python strata_manager.py apikey                      # list: name, masked key, last used, requests, tokens, from where
 python strata_manager.py apikey new analyst          # a key per client; prints it + base URLs / env vars / curl
 python strata_manager.py apikey show analyst         # the full key again, with the client setup
 python strata_manager.py apikey rename analyst lab-analyst
@@ -331,6 +331,47 @@ key: the usage columns tell you who still uses one before you revoke it.
 With a key, Maya's model download and delete endpoints work over the network
 too. `"require_api_key": false` turns keys off (the frontends' Host check is
 then back; add names to `router.allowed_hosts`); that needs `router restart`.
+
+## Metrics (Telegraf / InfluxDB)
+
+`GET /router/metrics` on the router port returns everything worth graphing
+as InfluxDB line protocol, for Telegraf's `inputs.http` (loopback needs no
+key; from elsewhere it takes a client key, like `/router/status`).
+`strata_manager.py metrics telegraf --install` writes
+`/etc/telegraf/telegraf.d/strata-manager.conf` (from
+`examples/telegraf-strata.conf`, with your router's port) and reloads
+Telegraf. It also turns on `inputs.nvidia_smi` for the GPUs' own numbers
+(utilization, memory, power, temperature, clocks, VRAM per process).
+`strata_manager.py metrics` prints what Telegraf will get.
+
+| Measurement | Tags | Fields |
+|---|---|---|
+| `strata_router` | | `owner` (the model on the GPUs), `loaded`, `swapping`, `held`, `inflight`, `waiting`, `models_enabled`, `uptime_s`, `version` |
+| `strata_model` | `model`, `engine`, `profile` | `state`, `loaded`, `enabled`, `pinned`, `weights`, `quant`, `inflight`, `waiting`, `requests`, `parallel`, `idle_left_s`, `loaded_for_s`, `tokens_in`/`tokens_out` (all-time); while its frontend runs: `tok_s` (now; 0 when idle), `tok_s_mean`, `prefill_tok_s_mean`, `phase`, `engine_running`/`_waiting`/`_queued`, `slots_busy`, `generated`, `prompt_tokens` |
+| `strata_engine` | `model`, `engine` | the frontend's counters since it started: `requests`, `prompt_tokens`, `reused`, `output_tokens`, `drafts_offered`, `drafts_accepted`, `prompt_ms`, `decode_ms` |
+| `strata_gpu` | `gpu`, `model` | the loaded model's PCIe traffic, `pcie_rx_mb_s`, `pcie_tx_mb_s` (nvidia-smi has none) |
+| `strata_client` | `client` (the key's name) | `inflight`, `requests`, `answers`, `errors`, `tokens_in`, `tokens_out`, `tokens_cached`, `last_used`, `active` (0: revoked) |
+| `strata_client_model` | `client`, `model` | `answers`, `errors`, `tokens_in`, `tokens_out`, `tokens_cached` |
+| `strata_request` | `model`, `profile`, `client`, `endpoint`, `status`, `stream` | one point per model request, at its end: `tokens_in`, `tokens_out`, `tokens_cached`, `duration_s`, `wait_s` (for its turn on the GPUs), `status_code`; with llama.cpp timings (Strata/Maya chat completions): `decode_tok_s`, `prefill_tok_s`, `prompt_ms`, `decode_ms` |
+
+The router reads each answer's token usage as it passes through (OpenAI chat
+and completions, Anthropic messages, OpenAI responses, Ollama; streamed or
+not), so tokens are counted per client: the frontends only know totals.
+Without keys every request is the client `anonymous`. Token and request
+counters only grow (they are kept in `key_usage.json` and `tokens.json`
+across restarts): graph them with `non_negative_derivative(…, 1m)`; the
+`strata_engine` ones restart at 0 with the frontend, which that also
+handles. Each finished request is sent on every scrape for `?window=`
+seconds (default 60) with its own nanosecond time, so the window must cover
+the scrape interval, and the input needs `precision = "1ns"` (the example has
+it): Telegraf's default rounds to the second, and two requests ending in the
+same second would then overwrite each other.
+
+```sql
+-- InfluxQL: output tokens per minute by client, and decode speed by model
+SELECT non_negative_derivative(last("tokens_out"), 1m) FROM "strata_client" WHERE $timeFilter GROUP BY time($__interval), "client"
+SELECT mean("decode_tok_s") FROM "strata_request" WHERE $timeFilter GROUP BY time($__interval), "model"
+```
 
 ## How the GPUs are shared
 
@@ -409,6 +450,7 @@ python strata_manager.py tokens [--poll]
 python strata_manager.py logs router|deepseek [--engine] [-f]
 python strata_manager.py groups save 2 --name "..." ; groups restore 2 ; autostart set 2
 python strata_manager.py apikey [new|show|rename|revoke NAME]
+python strata_manager.py metrics [--window 60]          # what Telegraf scrapes; `metrics telegraf [--install]`
 python strata_manager.py parallel [MODEL N|default] [--default N] [--now]
 python strata_manager.py doctor
 python strata_manager.py update [--check] [--install] [--ref TAG] [--verify]

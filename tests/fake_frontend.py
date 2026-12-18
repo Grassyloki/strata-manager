@@ -104,6 +104,10 @@ class H(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         state["out"] += 1
                         time.sleep(0.4 if slow else 0.01)
+                    # like the real frontends: the last chunk carries usage and llama.cpp timings
+                    self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,'
+                                     b'"prompt_tokens_details":{"cached_tokens":4}},'
+                                     b'"timings":{"predicted_per_second":50.0,"prompt_per_second":200.0}}\n\n')
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.close_connection = True
                     return

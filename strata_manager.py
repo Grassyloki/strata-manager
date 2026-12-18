@@ -911,6 +911,38 @@ def cmd_status(args):
         print(f"\n  {_c(ups, _C_YELLOW)}")
 
 
+TELEGRAF_EXAMPLE = os.path.join(HERE, "examples", "telegraf-strata.conf")
+TELEGRAF_CONF = "/etc/telegraf/telegraf.d/strata-manager.conf"
+
+
+def cmd_metrics(args):
+    """What Telegraf scrapes from /router/metrics (InfluxDB line protocol), or the Telegraf config for it."""
+    port = _router_port()
+    if args.what == "telegraf":
+        with open(TELEGRAF_EXAMPLE) as f:
+            conf = f.read().replace("127.0.0.1:10100/", f"127.0.0.1:{port}/")
+        if not args.install:
+            print(conf, end="")
+            return
+        d = os.path.dirname(TELEGRAF_CONF)
+        if not os.path.isdir(d):
+            _die(f"no {d}: is Telegraf installed?")
+        sr._atomic_write(TELEGRAF_CONF, conf, 0o644)
+        print(f"  wrote  {TELEGRAF_CONF}")
+        r = _systemctl("try-reload-or-restart", "telegraf")
+        print("  telegraf reloaded" if r.returncode == 0 else f"  telegraf reload failed: {r.stderr.strip()}")
+        return
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/router/metrics?window={args.window:g}",
+                                    timeout=5) as r:
+            sys.stdout.write(r.read().decode())
+    except urllib.error.HTTPError as e:
+        _die(f"/router/metrics: HTTP {e.code} (is the installed router older than this checkout? "
+             "`router install` updates it)")
+    except OSError as e:
+        _die(f"router not reachable on :{port}: {e}")
+
+
 def cmd_list(args):
     reg = _reg()
     st = _status() or {"models": {}}
@@ -1558,7 +1590,7 @@ def _key_line(k: dict, u: dict) -> str:
     req = u.get("requests") or 0
     ip = f" from {u['last_ip']}" if u.get("last_ip") else ""
     return (f"{k['name']:<18} {sr.mask_key(k['key']):<20} used {_ago(u.get('last_used')):<12}"
-            f"{req:>7} req{ip}")
+            f"{req:>7} req  {_fmt_tokens(u.get('in')):>6} in /{_fmt_tokens(u.get('out')):>6} out{ip}")
 
 
 def _public_host(reg: dict) -> str:
@@ -2252,7 +2284,8 @@ def _tui_apikey_screen(reg: dict):
     hdr = [(f"{len(keys)} key(s) in {sr.API_KEYS_FILE}", dim),
            ("Changes apply on the next request; nothing restarts or unloads.", dim),
            ("", 0),
-           (f"  {'name':<18} {'key':<20} {'last used':<17}{'requests':>8}  from", curses.A_BOLD)]
+           (f"  {'name':<18} {'key':<20} {'last used':<17}{'requests':>8}     {'tokens in / out':<21}from",
+            curses.A_BOLD)]
     items = []
     for k in keys:
         u = usage.get(sr.key_id(k["key"]), {})
@@ -2495,6 +2528,11 @@ Run with no arguments for the TUI. Registry: {sr.REGISTRY_FILE}
     s.set_defaults(fn=cmd_status)
     s = sub.add_parser("list", help="models, their names and profiles")
     s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("metrics", help="what Telegraf scrapes (InfluxDB line protocol) | telegraf [--install]")
+    s.add_argument("what", nargs="?", choices=["telegraf"], help="print (or --install) the Telegraf config")
+    s.add_argument("--window", type=float, default=60, help="requests finished in the last N seconds (60)")
+    s.add_argument("--install", action="store_true", help=f"write {TELEGRAF_CONF} and reload telegraf")
+    s.set_defaults(fn=cmd_metrics)
 
     s = sub.add_parser("start", help="serve a model (its port opens; it loads on the first request)")
     s.add_argument("model")

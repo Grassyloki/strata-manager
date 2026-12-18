@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Re-run `router install` (it restarts the router, which unloads the model).
+
+- **Metrics for Telegraf / InfluxDB.** `GET /router/metrics` answers in
+  InfluxDB line protocol: the router (which model is loaded), each model
+  (state, profile, live tok/s, queue, all-time tokens), the frontends' engine
+  counters, the loaded model's PCIe traffic, each client, and one point per
+  model request (tokens, duration, wait for the GPUs, decode/prefill speed).
+  `metrics` prints it; `metrics telegraf --install` writes a Telegraf config
+  (`examples/telegraf-strata.conf`, with `inputs.nvidia_smi` for the GPUs)
+  and reloads Telegraf. See README "Metrics".
+- **Tokens per client.** The router reads the token usage of every answer it
+  passes on (OpenAI, Anthropic, responses, Ollama; streamed or not) and
+  counts it against the client's key, per model too, with its requests in
+  flight. `apikey` and the TUI's API keys screen show tokens in/out per key;
+  `/router/status` has `inflight`, `in`, `out`, `cached` per key.
+
 ## 1.3.0 (2026-12-15)
 
 New features and a slight overhaul. Registries from 1.2 load unchanged; to
