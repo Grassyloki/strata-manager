@@ -12,6 +12,10 @@ Re-run `router install` (it restarts the router, which unloads the model).
   `metrics` prints it; `metrics telegraf --install` writes a Telegraf config
   (`examples/telegraf-strata.conf`, with `inputs.nvidia_smi` for the GPUs)
   and reloads Telegraf. See README "Metrics".
+- **Expert residency and hit rate in the metrics.** `strata_experts` in
+  `/router/metrics`: the share of a loaded MoE model's experts in VRAM (all
+  GPUs) and the last answer's expert cache hit rate, which the engines only
+  write to their logs. The Telegraf config stays as it is.
 - **Tokens per client.** The router reads the token usage of every answer it
   passes on (OpenAI, Anthropic, responses, Ollama; streamed or not) and
   counts it against the client's key, per model too, with its requests in

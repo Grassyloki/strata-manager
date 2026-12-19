@@ -349,6 +349,7 @@ Telegraf. It also turns on `inputs.nvidia_smi` for the GPUs' own numbers
 | `strata_router` | | `owner` (the model on the GPUs), `loaded`, `swapping`, `held`, `inflight`, `waiting`, `models_enabled`, `uptime_s`, `version` |
 | `strata_model` | `model`, `engine`, `profile` | `state`, `loaded`, `enabled`, `pinned`, `weights`, `quant`, `inflight`, `waiting`, `requests`, `parallel`, `idle_left_s`, `loaded_for_s`, `tokens_in`/`tokens_out` (all-time); while its frontend runs: `tok_s` (now; 0 when idle), `tok_s_mean`, `prefill_tok_s_mean`, `phase`, `engine_running`/`_waiting`/`_queued`, `slots_busy`, `generated`, `prompt_tokens` |
 | `strata_engine` | `model`, `engine` | the frontend's counters since it started: `requests`, `prompt_tokens`, `reused`, `output_tokens`, `drafts_offered`, `drafts_accepted`, `prompt_ms`, `decode_ms` |
+| `strata_experts` | `model` | a loaded MoE model's experts, from its engine log: `experts_vram_pct` (the share held in VRAM, all GPUs together), `experts_resident`, `experts_total`; after its first answer `expert_hit_pct` (the last answer's expert lookups the VRAM cache had), and on Strata `expert_hits`, `expert_lookups` |
 | `strata_gpu` | `gpu`, `model` | the loaded model's PCIe traffic, `pcie_rx_mb_s`, `pcie_tx_mb_s` (nvidia-smi has none) |
 | `strata_client` | `client` (the key's name) | `inflight`, `requests`, `answers`, `errors`, `tokens_in`, `tokens_out`, `tokens_cached`, `last_used`, `active` (0: revoked) |
 | `strata_client_model` | `client`, `model` | `answers`, `errors`, `tokens_in`, `tokens_out`, `tokens_cached` |
@@ -366,6 +367,12 @@ seconds (default 60) with its own nanosecond time, so the window must cover
 the scrape interval, and the input needs `precision = "1ns"` (the example has
 it): Telegraf's default rounds to the second, and two requests ending in the
 same second would then overwrite each other.
+
+The engines' hit rates do not count the same things: Strata's leaves out the
+experts its GPU read over PCIe or from the other GPU (its log line has that
+count too), so do not compare `expert_hit_pct` between engines. DeepSeek
+split by tensor parallel holds a part of each expert on every GPU;
+`experts_resident` and `experts_total` count whole ones.
 
 ```sql
 -- InfluxQL: output tokens per minute by client, and decode speed by model

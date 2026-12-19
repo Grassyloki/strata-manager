@@ -409,6 +409,81 @@ class MetricsTests(unittest.TestCase):
                          ["chat", "completions", "messages", None, "responses", "ollama_chat", None])
 
 
+class ExpertLogTests(unittest.TestCase):
+    """Lines as the engines wrote them (Strata 0.1.81, strata-dsv41, Maya v1.2.19 and v1.1.81)."""
+    STRATA = ("[strata] 2026-12-18 23:00:53 engine started: /x/strata --serve --pack /x/packs/y\n"
+              "strata generate: expert cache 6309 slots, 18.41 GiB of VRAM; policy is\n")
+    PEER = ("strata generate: peer GPU 1: 9966 experts, 29.13 GiB (filled in 4.9 s); with the primary's 6309 "
+            "that is 16275 of 24576 on the GPUs\n")
+    SLOTS = ("strata serve: #4870 mid-coverage expert cache (6309 of 24576 slots, 25.7%): adaptive defaults every "
+             "4 -> 2, swaps 96 -> 192, decay 0.70 -> 0.92\n")
+    HITS = ("strata serve: decode expert cache hit rate: 96.7% (1838860 hits / 1901283 lookups); 2001117 more read "
+            "by the GPU over PCIe or from another GPU (51.3% of all 3902400 routed)\n")
+    MAYA_START = "[maya] starting the engine: reading the model's weights ...\n"
+    DS4 = ("ds4: prompt chunk 8192 (about 85% of the experts on the CPU lane)\n"
+           "ds4: CUDA0 layers [0, 40] (tensor parallel 2, part 0) + head + blocks 0: weights 9.16 GB, experts "
+           "18.75 GB (1860 of 15488 in VRAM), caches 0.50 GB, 437 MiB free\n"
+           "ds4: CUDA1 layers [0, 42] (tensor parallel 2, part 1) + blocks 1,2: weights 9.21 GB, experts 18.90 GB "
+           "(1867 of 15616 in VRAM), caches 0.50 GB, 915 MiB free\n")
+    DONE = "[maya] done: 979 tokens in 153 s (34.4 tok/s) (stop, cancel=False), expert cache 63.8% hit\n"
+    GLM = ("glm split auto: layers [0, 24) on CUDA0, [24, 45) on CUDA1 - a token 8.8 ms predicted (CUDA0 8.1 ms, 153 "
+           "slots a layer | CUDA1 8.8 ms, 144 slots a layer), 88% of the routed experts in VRAM\n"
+           "glm fast: CUDA0 layers [0,24) expert pool 25.42 GB, 122-186 slots/layer (3138 total)\n"
+           "glm fast: CUDA1 layers [24,45) expert pool 25.58 GB, 113-160 slots/layer, the draft layer 141 (3109 total)\n"
+           "glm fast: CUDA0 tiers warm: 6048 experts (52.4 GB) in 18 s (2934.9 MB/s; slot order, parallel reads)\n")
+    GLM_LAST = "glm fast: CUDA1 tiers warm: 6336 experts (55.8 GB) in 11 s (5295.8 MB/s; slot order, parallel reads)\n"
+
+    def setUp(self):
+        import strata_router as rt
+        self.path = os.path.join(tempfile.mkdtemp(dir=_TMP), "m-engine.log")
+        self.write(self.STRATA + self.SLOTS + self.HITS)        # an earlier frontend's
+        self.log = rt.ExpertLog(self.path)
+
+    def write(self, text, mode="a"):
+        with open(self.path, mode) as f:
+            f.write(text)
+
+    def held(self):
+        f = self.log.fields()
+        return f.get("experts_resident"), f.get("experts_total"), f.get("experts_vram_pct"), f.get("expert_hit_pct")
+
+    def test_strata(self):
+        self.assertEqual(self.log.fields(), {}, "only what was logged since the frontend started")
+        self.write(self.STRATA + self.SLOTS)
+        self.assertEqual(self.held(), (6309, 24576, 25.67, None), "one GPU")
+        self.write(self.STRATA + self.PEER + self.SLOTS + self.HITS)
+        self.assertEqual(self.log.fields(), {"experts_resident": 16275, "experts_total": 24576,
+                                             "experts_vram_pct": 66.22, "expert_hit_pct": 96.7,
+                                             "expert_hits": 1838860, "expert_lookups": 1901283}, "both GPUs")
+        self.write(self.STRATA)
+        self.assertEqual(self.log.fields(), {}, "a new engine: nothing known yet")
+
+    def test_maya_deepseek(self):
+        self.write(self.MAYA_START + self.DS4)
+        self.assertEqual(self.held(), (1864, 15552, 11.99, None), "whole experts, not the halves of tensor parallel")
+        self.write("[maya] answering: 5 of max 9 tokens, 1.0 tok/s, 1 s" + self.DONE)
+        self.assertEqual(self.held(), (1864, 15552, 11.99, 63.8))
+        self.write(self.MAYA_START + self.DS4.replace("(tensor parallel 2, part 0) ", "")
+                   .replace("(tensor parallel 2, part 1) ", ""))
+        self.assertEqual(self.held()[:2], (3727, 31104), "split by layers: each GPU has its own experts")
+
+    def test_maya_glm(self):
+        self.write(self.MAYA_START + self.GLM)
+        self.assertEqual(self.log.fields(), {}, "not before every GPU has told both numbers")
+        self.write(self.GLM_LAST + self.DONE)
+        self.assertEqual(self.held(), (6247, 12384, 50.44, 63.8))
+
+    def test_partial_line_and_truncated_log(self):
+        self.write(self.STRATA + self.SLOTS + self.HITS[:60])
+        self.assertEqual(self.held(), (6309, 24576, 25.67, None))
+        self.write(self.HITS[60:])
+        self.assertEqual(self.held()[3], 96.7)
+        self.write(self.STRATA + self.PEER, "w")
+        self.assertEqual(self.held(), (16275, 24576, 66.22, None))
+        os.unlink(self.path)
+        self.assertEqual(self.held(), (16275, 24576, 66.22, None), "no log: what it knew")
+
+
 class TokenBookTests(unittest.TestCase):
     def test_identity(self):
         import strata_router as rt
@@ -777,6 +852,8 @@ class RouterTests(unittest.TestCase):
                 r.read()
             time.sleep(0.2)     # the router closes the request after the client has its last byte
             self.ctl("poll")
+            with open(sr.engine_log_path("a"), "a") as f:
+                f.write(ExpertLogTests.STRATA + ExpertLogTests.PEER + ExpertLogTests.HITS)
             with urllib.request.urlopen(f"http://127.0.0.1:{self.ports['router']}/router/metrics", timeout=5) as r:
                 self.assertTrue(r.headers["Content-Type"].startswith("text/plain"))
                 pts = parse_lp(r.read().decode())
@@ -791,6 +868,8 @@ class RouterTests(unittest.TestCase):
         models = {t["model"]: f for t, f, _ in by["strata_model"]}
         self.assertEqual((models["a"]["state"], models["a"]["loaded"]), ("loaded", 1))
         self.assertIsInstance(models["a"]["tok_s"], float, "a float always, or Influx rejects the field")
+        self.assertEqual([(t, f["experts_vram_pct"], f["expert_hit_pct"]) for t, f, _ in by["strata_experts"]],
+                         [({"model": "a"}, 66.22, 96.7)], "the loaded model only")
         bot = [f for t, f, _ in by["strata_client"] if t["client"] == "metrics bot"][0]
         self.assertEqual((bot["answers"], bot["tokens_in"], bot["tokens_out"], bot["tokens_cached"], bot["inflight"]),
                          (2, 20, 8, 4, 0))

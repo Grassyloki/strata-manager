@@ -36,6 +36,7 @@ import http.server
 import json
 import os
 import pwd
+import re
 import secrets
 import signal
 import subprocess
@@ -656,6 +657,95 @@ def _i(v) -> int | None:
     return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+class ExpertLog:
+    """How much of a MoE model's experts the engine holds in VRAM, and how often the cache there had the expert
+    a token needed. The engines only log it, so this follows the engine log: from where it ended when the
+    frontend started, forgetting what it knew at every engine start in it."""
+    _START = re.compile(r"\] \S+ \S+ engine started: |\[maya\] starting the engine")
+    # Strata: the first GPU's cache alone, and with the second GPU's share (which then is the model's)
+    _SLOTS = re.compile(r"expert cache \((\d+) of (\d+) slots, ")
+    _PEER = re.compile(r"with the primary's \d+ that is (\d+) of (\d+) on the GPUs")
+    # DeepSeek (Strata and Maya), a line per GPU. Under tensor parallel N each holds 1/N of every expert.
+    _DS4 = re.compile(r"ds4: (CUDA\d+) layers (?:.*?\(tensor parallel (\d+),)?.*?\((\d+) of (\d+) in VRAM\)")
+    # Maya GLM, two lines per GPU: the slots of its pool, and all the experts of its layers
+    _GLM_POOL = re.compile(r"glm fast: (CUDA\d+) layers .* expert pool .*\((\d+) total\)")
+    _GLM_ALL = re.compile(r"glm fast: (CUDA\d+) tiers warm: (\d+) experts")
+    _HITS = re.compile(r"decode expert cache hit rate: ([\d.]+)% \((\d+) hits / (\d+) lookups\)")
+    _HIT_PCT = re.compile(r"\[maya\] done: .*expert cache ([\d.]+)% hit")
+
+    def __init__(self, path: str):
+        self.path = path
+        self.lock = threading.Lock()        # two scrapes at once
+        self.buf = b""
+        self._forget()
+        try:
+            self.pos = os.path.getsize(path)
+        except OSError:
+            self.pos = 0
+
+    def _forget(self) -> None:
+        self.slots: tuple[int, int] | None = None
+        self.peer: tuple[int, int] | None = None
+        self.ds4: dict[str, tuple[int, int, int]] = {}
+        self.glm_pool: dict[str, int] = {}
+        self.glm_all: dict[str, int] = {}
+        self.hit: dict = {}
+
+    def fields(self) -> dict:
+        """The strata_experts fields, after reading what the engine logged since the last call. Empty: nothing
+        known (not a MoE model, or an engine that logs none of it)."""
+        with self.lock:
+            self._read()
+            held = self._held()
+            out = dict(self.hit)
+            if held and held[1]:
+                out.update(experts_resident=held[0], experts_total=held[1],
+                           experts_vram_pct=round(100 * held[0] / held[1], 2))
+            return out
+
+    def _held(self) -> tuple[int, int] | None:
+        """(experts in VRAM, experts of the model), over all GPUs."""
+        if self.ds4:
+            n = max(tp for tp, _, _ in self.ds4.values())
+            return (round(sum(x[1] for x in self.ds4.values()) / n), round(sum(x[2] for x in self.ds4.values()) / n))
+        if self.glm_pool and self.glm_pool.keys() == self.glm_all.keys():
+            return sum(self.glm_pool.values()), sum(self.glm_all.values())
+        return self.peer or self.slots
+
+    def _read(self) -> None:
+        try:
+            with open(self.path, "rb") as f:
+                if os.fstat(f.fileno()).st_size < self.pos:     # truncated, or a new file
+                    self.pos, self.buf = 0, b""
+                f.seek(self.pos)
+                while data := f.read(1 << 20):
+                    self.pos += len(data)
+                    *lines, self.buf = (self.buf + data).split(b"\n")
+                    for ln in lines:
+                        if b"expert" in ln or b"engine" in ln:
+                            self._line(ln.decode(errors="replace"))
+        except OSError:
+            pass
+
+    def _line(self, ln: str) -> None:
+        if self._START.search(ln):
+            self._forget()
+        elif m := self._HITS.search(ln):
+            self.hit = {"expert_hit_pct": float(m[1]), "expert_hits": int(m[2]), "expert_lookups": int(m[3])}
+        elif m := self._HIT_PCT.search(ln):
+            self.hit = {"expert_hit_pct": float(m[1])}
+        elif m := self._PEER.search(ln):
+            self.peer = int(m[1]), int(m[2])
+        elif m := self._SLOTS.search(ln):
+            self.slots = int(m[1]), int(m[2])
+        elif m := self._DS4.search(ln):
+            self.ds4[m[1]] = int(m[2] or 1), int(m[3]), int(m[4])
+        elif m := self._GLM_POOL.search(ln):
+            self.glm_pool[m[1]] = int(m[2])
+        elif m := self._GLM_ALL.search(ln):
+            self.glm_all[m[1]] = int(m[2])
+
+
 # =============================================================================
 # BACKENDS
 # =============================================================================
@@ -695,6 +785,7 @@ class Backend:
         self.last_metrics = 0.0
         self.engine_totals: dict = {}    # the frontend's own /metrics totals (since its start)
         self.gpus_hw: list[dict] = []    # its hardware snapshot: per-GPU PCIe traffic (nvidia-smi has none)
+        self.experts: ExpertLog | None = None   # what its engine logs about the experts in VRAM
         self.requests = 0
         self.plock = threading.RLock()   # one start/stop of this frontend at a time
 
@@ -887,6 +978,7 @@ class Router:
         if self.uid == 0 and sr.RUN_USER != "root":   # run by hand as root: still serve as the service account
             pw = pwd.getpwnam(sr.RUN_USER)
             kw = {"user": pw.pw_uid, "group": pw.pw_gid, "extra_groups": [pw.pw_gid]}
+        b.experts = ExpertLog(sr.engine_log_path(b.key))      # from here on it is this frontend's
         try:
             b.proc = subprocess.Popen(argv, cwd=e.get("cwd") or sr.RUN_HOME, env=env, stdin=subprocess.DEVNULL,
                                       stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, **kw)
@@ -1552,6 +1644,8 @@ class Router:
                     **{f: _i(et.get(f)) for f in ("requests", "prompt_tokens", "reused", "output_tokens",
                                                   "drafts_offered", "drafts_accepted")},
                     "prompt_ms": _f(et.get("prompt_ms")), "decode_ms": _f(et.get("decode_ms"))})
+            if m["state"] == "loaded" and b.experts:
+                add("strata_experts", {"model": k}, b.experts.fields())
             if b is self.owner and live:
                 for g in b.gpus_hw:
                     add("strata_gpu", {"gpu": _i(g.get("index")), "model": k}, {
